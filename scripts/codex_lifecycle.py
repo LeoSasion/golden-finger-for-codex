@@ -29,6 +29,8 @@ APP_TOOLS_SCHEMA_VERSION = 4
 MAX_APP_TOOL_FRAME_BYTES = 8 * 1024 * 1024
 DEFAULT_PIPE_TIMEOUT_SECONDS = 1.5
 DEFAULT_INVENTORY_REFRESH_SECONDS = 2.0
+UNSUPPORTED_INVENTORY_REFRESH_SECONDS = 30.0
+INVENTORY_UNSUPPORTED = "app_bridge_inventory_unsupported"
 INVENTORY_STALE_SECONDS = 8.0
 MAX_VISIBLE_TASKS = 50
 _THREAD_ID_PATTERN = re.compile(
@@ -433,6 +435,11 @@ class _NativePipeJsonRpc:
             )
         error = response.get("error")
         if isinstance(error, dict):
+            if method == "tools/list" and (
+                error.get("code") == -32601
+                or (error.get("code") == -1 and error.get("message") == "No handler registered for method: tools/list")
+            ):
+                raise CodexLifecycleError(INVENTORY_UNSUPPORTED, "Codex Desktop does not expose this task inventory interface.")
             raise CodexLifecycleError(
                 "app_bridge_request_failed",
                 _display_text(error.get("message"), fallback="Codex rejected the request.", limit=300),
@@ -543,7 +550,8 @@ def probe_codex_task_inventory(
     if not candidates:
         return unavailable_inventory("app_bridge_unavailable")
 
-    last_error = "app_bridge_unavailable"
+    last_error = None
+    unsupported_seen = False
     for path in candidates:
         try:
             with _NativePipeJsonRpc(path, timeout_seconds=timeout_seconds) as rpc:
@@ -576,9 +584,13 @@ def probe_codex_task_inventory(
                     except CodexLifecycleError as exc:
                         last_error = exc.code
         except (CodexLifecycleError, OSError) as exc:
-            last_error = (
-                exc.code if isinstance(exc, CodexLifecycleError) else "app_bridge_unavailable"
-            )
+            if isinstance(exc, CodexLifecycleError):
+                if exc.code == INVENTORY_UNSUPPORTED:
+                    unsupported_seen = True
+                elif exc.code != "app_bridge_unavailable":
+                    last_error = exc.code
+    if last_error is None:
+        last_error = INVENTORY_UNSUPPORTED if unsupported_seen else "app_bridge_unavailable"
     return unavailable_inventory(last_error)
 
 
@@ -648,8 +660,11 @@ class CodexTaskMonitor:
 
     def _run(self) -> None:
         while not self._stop.is_set():
-            self.probe_now()
-            self._wake.wait(self._refresh_seconds)
+            inventory = self.probe_now()
+            delay = self._refresh_seconds
+            if inventory.error_code == INVENTORY_UNSUPPORTED:
+                delay = max(delay, UNSUPPORTED_INVENTORY_REFRESH_SECONDS)
+            self._wake.wait(delay)
             self._wake.clear()
 
 
@@ -762,6 +777,56 @@ def _process_has_exited(process_id: int) -> bool:
         kernel32.CloseHandle(handle)
 
 
+def _process_application_id(process_id: int) -> str | None:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.GetApplicationUserModelId.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.UINT), wintypes.LPWSTR)
+    kernel32.GetApplicationUserModelId.restype = wintypes.LONG
+    handle = kernel32.OpenProcess(0x1000, False, process_id)
+    if not handle:
+        return None
+    try:
+        buffer = ctypes.create_unicode_buffer(256)
+        size = wintypes.UINT(len(buffer))
+        if kernel32.GetApplicationUserModelId(handle, ctypes.byref(size), buffer) == 0:
+            return buffer.value
+        return None
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def codex_relaunch_command(executable: str, process_ids: Iterable[int]) -> tuple[str, str | None, str | None] | None:
+    if "\\windowsapps\\openai.codex_" not in os.path.normcase(executable):
+        return executable, None, str(Path(executable).parent)
+
+    # Windows can refuse to open a Store executable directly. Resolve its
+    # registered launch identity while the verified process is still running.
+    app_ids = {_process_application_id(pid) for pid in process_ids}
+    if len(app_ids) != 1:
+        return None
+    app_id = next(iter(app_ids))
+    system_root = Path(os.environ.get("SystemRoot", ""))
+    if not app_id or not re.fullmatch(r"OpenAI\.Codex_[a-z0-9]+![a-z0-9.]+", app_id, re.IGNORECASE):
+        return None
+    launcher = system_root / "explorer.exe"
+    if not launcher.is_absolute() or not launcher.is_file():
+        return None
+    return str(launcher), "shell:AppsFolder\\" + app_id, None
+
+
+def request_codex_relaunch(command: tuple[str, str | None, str | None]) -> int:
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    shell32.ShellExecuteW.argtypes = (
+        wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR,
+        wintypes.LPCWSTR, ctypes.c_int,
+    )
+    shell32.ShellExecuteW.restype = ctypes.c_void_p
+    executable, arguments, directory = command
+    return int(shell32.ShellExecuteW(None, "open", executable, arguments, directory, 1) or 0)
+
+
 def graceful_restart_codex(*, timeout_seconds: float = 15.0) -> RestartResult:
     """Ask Codex to close normally, then relaunch; never force-terminate it."""
 
@@ -773,6 +838,11 @@ def graceful_restart_codex(*, timeout_seconds: float = 15.0) -> RestartResult:
     executables = {str(Path(target.executable)) for target in targets}
     if len(executables) != 1:
         return RestartResult(False, "ambiguous_codex_runtime", "检测到多个不同的 Codex 运行版本。")
+    executable = next(iter(executables))
+    process_ids = {target.process_id for target in targets}
+    launch_command = codex_relaunch_command(executable, process_ids)
+    if launch_command is None:
+        return RestartResult(False, "codex_launch_target_unverified", "无法确认 Codex 的注册启动入口，已取消重启。")
 
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     user32.PostMessageW.argtypes = (
@@ -786,7 +856,6 @@ def graceful_restart_codex(*, timeout_seconds: float = 15.0) -> RestartResult:
         if not user32.PostMessageW(target.hwnd, 0x0010, 0, 0):
             return RestartResult(False, "codex_close_failed", "Codex 未接受正常关闭请求。")
 
-    process_ids = {target.process_id for target in targets}
     deadline = time.monotonic() + max(1.0, float(timeout_seconds))
     while time.monotonic() < deadline:
         if all(_process_has_exited(process_id) for process_id in process_ids):
@@ -799,26 +868,21 @@ def graceful_restart_codex(*, timeout_seconds: float = 15.0) -> RestartResult:
             "Codex 未在时限内正常退出；已放弃重启，未强制结束进程。",
         )
 
-    executable = next(iter(executables))
-    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
-    shell32.ShellExecuteW.argtypes = (
-        wintypes.HWND,
-        wintypes.LPCWSTR,
-        wintypes.LPCWSTR,
-        wintypes.LPCWSTR,
-        wintypes.LPCWSTR,
-        ctypes.c_int,
-    )
-    shell32.ShellExecuteW.restype = ctypes.c_void_p
-    result = shell32.ShellExecuteW(
-        None,
-        "open",
-        executable,
-        None,
-        str(Path(executable).parent),
-        1,
-    )
-    result_value = int(result or 0)
-    if result_value <= 32:
+    if request_codex_relaunch(launch_command) <= 32:
         return RestartResult(False, "codex_launch_failed", "Codex 已关闭，但自动重新打开失败。")
-    return RestartResult(True, "restarted", "Codex 已正常关闭并重新打开。")
+
+    expected_path = os.path.normcase(executable)
+    deadline = time.monotonic() + max(1.0, float(timeout_seconds))
+    while time.monotonic() < deadline:
+        if any(
+            target.process_id not in process_ids
+            and os.path.normcase(str(Path(target.executable))) == expected_path
+            for target in find_codex_desktop_targets()
+        ):
+            return RestartResult(True, "restarted", "Codex 已正常关闭并重新打开。")
+        time.sleep(0.1)
+    return RestartResult(
+        False,
+        "codex_reopen_unverified",
+        "已请求打开 Codex，但时限内未看到同一版本的新窗口。",
+    )

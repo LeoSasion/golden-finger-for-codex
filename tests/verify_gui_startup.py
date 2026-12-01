@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 
@@ -113,6 +114,8 @@ class OwnedGui:
         self.user.IsWindowVisible.restype = wintypes.BOOL
         self.user.GetWindow.argtypes = (wintypes.HWND, wintypes.UINT)
         self.user.GetWindow.restype = wintypes.HWND
+        self.user.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+        self.user.GetWindowTextW.restype = ctypes.c_int
         self.user.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
         self.user.PostMessageW.restype = wintypes.BOOL
         self.callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -147,7 +150,11 @@ class OwnedGui:
             owner = wintypes.DWORD()
             self.user.GetWindowThreadProcessId(window, ctypes.byref(owner))
             if owner.value == self.pid and self.user.IsWindowVisible(window) and not self.user.GetWindow(window, 4):
-                windows.append(window)
+                # Ignore the nearly transparent helper window used for hit testing.
+                title = ctypes.create_unicode_buffer(64)
+                self.user.GetWindowTextW(window, title, len(title))
+                if title.value == "Codex金手指":
+                    windows.append(window)
             return True
 
         require(self.user.EnumWindows(collect, 0), "window_enumeration_failed")
@@ -155,10 +162,16 @@ class OwnedGui:
 
     def wait_visible(self):
         deadline = time.monotonic() + 10
+        last_windows = []
+        stable_since = time.monotonic()
         while time.monotonic() < deadline:
             require(self.kernel.WaitForSingleObject(self.handle, 0) == 258, "broker_exited_before_gui")
-            windows = self.visible_windows()
-            if windows:
+            windows = sorted(self.visible_windows())
+            if windows != last_windows:
+                last_windows = windows
+                stable_since = time.monotonic()
+            # Tk can replace its native top-level wrapper while applying startup geometry.
+            elif windows and time.monotonic() - stable_since >= 0.5:
                 return len(windows)
             time.sleep(0.05)
         raise CheckFailed("gui_session_unavailable_or_window_deadline")
@@ -185,6 +198,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", type=Path, default=Path("dist/golden-finger-0.3.1"))
     parser.add_argument("--output", type=Path, default=Path("build/gui-startup-031-result.json"))
+    parser.add_argument("--restart", action="store_true", help="Also reopen the fixture using the real Windows lifecycle calls")
     options = parser.parse_args()
     require(os.name == "nt", "windows_required")
     workspace = Path(__file__).resolve().parents[1]
@@ -228,6 +242,7 @@ def main():
     gui = None
     broker_path = None
     broker_pid = None
+    restart_unverified = False
     endpoint = local / "GoldenFinger" / "endpoint.json"
     try:
         require(not endpoint.exists() and not root.exists(), "fixture_not_fresh")
@@ -260,6 +275,51 @@ def main():
         report["visible_owned_window_count"] = gui.wait_visible()
         report["broker_pid"] = broker_pid
         report["checks"].append("new_broker_image_within_installation_has_visible_gui_window")
+        if options.restart:
+            sys.path.insert(0, str(package / "scripts"))
+            import codex_lifecycle as lifecycle
+
+            previous_pid = broker_pid
+            original_targets = tuple(lifecycle.CodexDesktopTarget(hwnd, previous_pid, str(broker_path))
+                                     for hwnd in gui.visible_windows())
+            require(bool(original_targets), "no_fixture_window_to_restart")
+
+            def owned_targets():
+                # The initial discovery yields only windows from the verified test installation.
+                nonlocal original_targets
+                if original_targets:
+                    targets, original_targets = original_targets, ()
+                    return targets
+                try:
+                    pid = health(endpoint, expected)
+                    if pid == previous_pid:
+                        return ()
+                    candidate = OwnedGui(pid, broker_path, root, started_ns)
+                    try:
+                        return tuple(lifecycle.CodexDesktopTarget(hwnd, pid, str(broker_path))
+                                     for hwnd in candidate.visible_windows())
+                    finally:
+                        candidate.release()
+                except (OSError, ValueError, CheckFailed):
+                    return ()
+
+            restart_unverified = True
+            with patch.dict(os.environ, environment, clear=True), \
+                    patch.object(lifecycle, "find_codex_desktop_targets", owned_targets):
+                result = lifecycle.graceful_restart_codex()
+            if not result.ok:
+                report["restart_reason_code"] = result.code
+            require(result.ok, "fixture_reopen_failed")
+            require(gui.kernel.WaitForSingleObject(gui.handle, 0) == 0, "original_fixture_still_running")
+            broker_pid = health(endpoint, expected)
+            require(broker_pid != previous_pid, "fixture_reused_original_process")
+            reopened = OwnedGui(broker_pid, broker_path, root, started_ns)
+            gui.release()
+            gui = reopened
+            report["reopened_broker_pid"] = broker_pid
+            report["reopened_visible_window_count"] = gui.wait_visible()
+            restart_unverified = False
+            report["checks"].append("real_windows_lifecycle_reopened_fixture_in_a_new_process")
         require(not any(codex.rglob("*")), "isolated_codex_directory_changed")
         report["checks"].append("isolated_codex_configuration_untouched")
         report["passed"] = True
@@ -272,9 +332,13 @@ def main():
         try:
             # A launcher failure may still have started a GUI. Only recover its
             # isolated endpoint PID and apply exactly the same ownership checks.
-            if gui is None and broker_path is not None and endpoint.is_file():
-                broker_pid = health(endpoint, expected)
-                gui = OwnedGui(broker_pid, broker_path, root, started_ns)
+            if (gui is None or restart_unverified) and broker_path is not None and endpoint.is_file():
+                current_pid = health(endpoint, expected)
+                if gui is None or current_pid != gui.pid:
+                    recovered = OwnedGui(current_pid, broker_path, root, started_ns)
+                    if gui is not None:
+                        gui.release()
+                    gui = recovered
             if gui is not None:
                 closed = gui.close_normally()
                 require(closed, "normal_close_deadline_exceeded")
@@ -290,7 +354,7 @@ def main():
             if gui is not None:
                 gui.release()
         children_done = all(child.poll() is not None for child in children)
-        if closed and children_done:
+        if closed and children_done and not restart_unverified:
             try:
                 require(temporary.resolve().is_relative_to(build) and temporary != build,
                         "cleanup_path_outside_fixture")

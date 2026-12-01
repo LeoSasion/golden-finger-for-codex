@@ -12,6 +12,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -20,7 +21,7 @@ import time
 import tkinter as tk
 from tkinter import ttk
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
 
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
@@ -64,13 +65,18 @@ from relay_broker import (
 )
 from codex_lifecycle import (
     APP_TOOLS_SCHEMA_VERSION,
+    CodexDesktopTarget,
     CodexLifecycleError,
     CodexTask,
     CodexTaskInventory,
     CodexTaskMonitor,
+    _NativePipeJsonRpc,
+    codex_relaunch_command,
     extract_codex_thread_id,
+    graceful_restart_codex,
     is_codex_desktop_executable,
     parse_list_threads_payload,
+    probe_codex_task_inventory,
 )
 import relay_mcp_server
 from relay_recovery import RecoveryJournal
@@ -194,6 +200,110 @@ class LifecycleTests(unittest.TestCase):
             source_count=1,
         )
         self.assertFalse(stale.is_fresh())
+
+    @unittest.skipUnless(os.name == "nt", "Windows bridge contract")
+    def test_inventory_reports_removed_desktop_method(self) -> None:
+        rpc = _NativePipeJsonRpc("fixture", timeout_seconds=1)
+        payload = json.dumps({"id": 1, "error": {
+            "code": -1, "message": "No handler registered for method: tools/list",
+        }}).encode("ascii")
+        with patch.object(_NativePipeJsonRpc, "__enter__", return_value=rpc), \
+                patch.object(rpc, "_write_all") as write, \
+                patch.object(rpc, "_read_exact", side_effect=[struct.pack("<I", len(payload)), payload]):
+            inventory = probe_codex_task_inventory([THREAD_A], pipe_paths=("fixture",))
+        self.assertFalse(inventory.is_fresh())
+        self.assertEqual(inventory.error_code, "app_bridge_inventory_unsupported")
+        self.assertEqual(inventory.tasks, ())
+        write.assert_called_once()
+
+    def test_inventory_keeps_looking_after_an_unsupported_bridge(self) -> None:
+        incompatible = MagicMock()
+        incompatible.__enter__.return_value = incompatible
+        incompatible.request.side_effect = CodexLifecycleError("app_bridge_inventory_unsupported", "Missing method")
+        compatible = MagicMock()
+        compatible.__enter__.return_value = compatible
+        compatible.request.side_effect = [
+            {"tools": [{"namespace": "fixture", "name": "list_threads"}]},
+            {"success": True, "contentItems": [{"type": "inputText", "text": json.dumps(self.inventory_payload())}]},
+        ]
+        with patch("codex_lifecycle._NativePipeJsonRpc", side_effect=[incompatible, compatible]), \
+                patch("codex_lifecycle._remember_pipe_path") as remember:
+            inventory = probe_codex_task_inventory([THREAD_A], pipe_paths=("old", "supported"))
+        self.assertTrue(inventory.is_fresh())
+        self.assertTrue(inventory.active_tasks)
+        incompatible.request.assert_called_once_with("tools/list", {"threadStartKind": "all"})
+        remember.assert_called_once_with("supported")
+
+    @unittest.skipUnless(os.name == "nt", "Windows restart contract")
+    def test_safe_restart_waits_for_exit_and_reports_launch_failure(self) -> None:
+        target = CodexDesktopTarget(hwnd=10, process_id=11, executable=r"C:\Fixture\ChatGPT.exe")
+        user32 = Mock()
+        user32.PostMessageW.return_value = True
+        shell32 = Mock()
+        shell32.ShellExecuteW.return_value = 5
+
+        with patch("codex_lifecycle.find_codex_desktop_targets", return_value=(target,)), \
+                patch("codex_lifecycle.ctypes.WinDLL", side_effect=[user32, shell32]) as dll, \
+                patch("codex_lifecycle._process_has_exited", return_value=False) as exited, \
+                patch("codex_lifecycle.time.monotonic", side_effect=[0, 0, 2]), \
+                patch("codex_lifecycle.time.sleep"):
+            result = graceful_restart_codex(timeout_seconds=1)
+            self.assertEqual(result.code, "codex_close_timeout")
+            self.assertFalse(result.ok)
+            user32.PostMessageW.assert_called_once_with(10, 0x0010, 0, 0)
+            exited.assert_called_once_with(11)
+            dll.assert_called_once_with("user32", use_last_error=True)
+            shell32.ShellExecuteW.assert_not_called()
+
+        with patch("codex_lifecycle.find_codex_desktop_targets", return_value=(target,)), \
+                patch("codex_lifecycle.ctypes.WinDLL", side_effect=[user32, shell32]), \
+                patch("codex_lifecycle._process_has_exited", return_value=True):
+            result = graceful_restart_codex()
+            self.assertEqual(result.code, "codex_launch_failed")
+            self.assertFalse(result.ok)
+            shell32.ShellExecuteW.assert_called_once_with(None, "open", target.executable, None, r"C:\Fixture", 1)
+
+    @unittest.skipUnless(os.name == "nt", "Windows restart contract")
+    def test_safe_restart_requires_a_new_visible_desktop_window(self) -> None:
+        target = CodexDesktopTarget(hwnd=10, process_id=11, executable=r"C:\Fixture\ChatGPT.exe")
+        unrelated = CodexDesktopTarget(hwnd=20, process_id=12, executable=r"C:\Other\ChatGPT.exe")
+        reopened = CodexDesktopTarget(hwnd=30, process_id=13, executable=target.executable.lower())
+        user32 = Mock()
+        user32.PostMessageW.return_value = True
+        shell32 = Mock()
+        shell32.ShellExecuteW.return_value = 33
+
+        for windows, time_values, code in (
+            ([(target,), (target, unrelated)], [0, 0, 0, 0, 2], "codex_reopen_unverified"),
+            ([(target,), (reopened,)], [0, 0, 0, 0], "restarted"),
+        ):
+            with self.subTest(code=code), \
+                    patch("codex_lifecycle.find_codex_desktop_targets", side_effect=windows), \
+                    patch("codex_lifecycle.ctypes.WinDLL", side_effect=[user32, shell32]), \
+                    patch("codex_lifecycle._process_has_exited", return_value=True), \
+                    patch("codex_lifecycle.time.monotonic", side_effect=time_values), \
+                    patch("codex_lifecycle.time.sleep"):
+                result = graceful_restart_codex(timeout_seconds=1)
+                self.assertEqual(result.code, code)
+                self.assertEqual(result.ok, code == "restarted")
+
+    @unittest.skipUnless(os.name == "nt", "Windows packaged app activation")
+    def test_packaged_restart_resolves_registered_application_before_closing(self) -> None:
+        packaged = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe"
+        target = CodexDesktopTarget(hwnd=10, process_id=11, executable=packaged)
+        with patch("codex_lifecycle._process_application_id", return_value="OpenAI.Codex_2p2nqsd0c76g0!App") as query:
+            self.assertEqual(codex_relaunch_command(packaged, {11}), (
+                str(Path(os.environ["SystemRoot"]) / "explorer.exe"),
+                r"shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!App",
+                None,
+            ))
+            query.assert_called_once_with(11)
+
+        with patch("codex_lifecycle.find_codex_desktop_targets", return_value=(target,)), \
+                patch("codex_lifecycle._process_application_id", return_value=None), \
+                patch("codex_lifecycle.ctypes.WinDLL") as dll:
+            self.assertEqual(graceful_restart_codex().code, "codex_launch_target_unverified")
+            dll.assert_not_called()
 
     def test_inventory_monitor_uses_only_registered_thread_ids(self) -> None:
         observed: list[tuple[str, ...]] = []

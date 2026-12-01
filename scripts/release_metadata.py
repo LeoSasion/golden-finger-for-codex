@@ -11,7 +11,7 @@ import re
 import subprocess
 import sys
 
-VERSION = "0.5.1"
+VERSION = "0.5.2"
 MANIFEST_SCHEMA_VERSION = 2
 
 

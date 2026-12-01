@@ -50,6 +50,7 @@ except ImportError:  # Source-mode fallback; release builds always include Pillo
     Image = ImageDraw = ImageFilter = ImageTk = None  # type: ignore[assignment]
 
 from codex_lifecycle import (
+    INVENTORY_UNSUPPORTED,
     CodexTask,
     CodexTaskInventory,
     CodexTaskMonitor,
@@ -383,6 +384,13 @@ def empty_state_copy(
 ) -> tuple[str, str, str, str]:
     """Distinguish filter-empty, first-use, and inventory-error states."""
 
+    if not inventory_available and inventory_error_code == INVENTORY_UNSUPPORTED:
+        return (
+            "当前 Codex 版本未提供兼容的任务清单接口",
+            "金手指仍可接收授权请求 · 安全重启已禁用",
+            "本地中继可用",
+            "任务清单接口暂不兼容。金手指收到授权请求后仍会在这里显示。",
+        )
     if not inventory_available and inventory_error_code not in {
         None,
         "awaiting_thread_metadata",
@@ -5204,6 +5212,8 @@ class RelayWindow(ExperienceUI):
             self.inventory_label.configure(
                 text="等待任一 Codex 任务连接金手指 · 收到请求后会自动提醒"
             )
+        elif inventory.error_code == INVENTORY_UNSUPPORTED:
+            self.inventory_label.configure(text="当前 Codex 版本未提供兼容的任务清单接口")
         else:
             reason = inventory.error_code or "unknown"
             self.inventory_label.configure(
@@ -5216,6 +5226,8 @@ class RelayWindow(ExperienceUI):
         elif not inventory.available:
             if inventory.error_code == "awaiting_thread_metadata":
                 restart_text = "等待 Codex 任务连接，保持禁用"
+            elif inventory.error_code == INVENTORY_UNSUPPORTED:
+                restart_text = "任务清单接口暂不兼容，安全重启已禁用"
             else:
                 restart_text = "任务清单不可用；打开诊断后重试"
         elif not inventory_fresh:

@@ -125,7 +125,7 @@ The unit suite additionally creates a temporary direct `.py` argument, verifies 
 
 Plugin installation, Codex restart, and live MCP integration are separate client-impacting actions. Do not perform them as part of the source/unit smoke tests. When explicitly authorized, install the protocol-7 client plugin and window runtime from the same exact build, start the window manually, call \`relay_health\`, then test \`request_consent\` before testing the fixed print command. Health must report matching connector/Broker versions and build IDs. For the pull-loop check, use one separately reviewed fixed command that remains running longer than the frozen per-call wait: Codex must follow each response's exact `polling.next_arguments`, including the same request ID and claim token, until the terminal result, without asking the user to send an extra completion message.
 
-For the lifecycle panel, first verify that any active Codex/ChatGPT task or pending/running relay request disables “安全重启 Codex”. Simulate unsupported schema, partial sources, a full 50-row non-pinned result, an unknown status, stale inventory, and a non-Codex named-pipe owner; each case must keep restart disabled. Only under a separately explicit live-restart authorization, let every task become idle and click once: the window must acquire its intake gate, refresh inventory, send normal close, refuse force termination on timeout, and relaunch the exact validated Codex Desktop executable. The source/unit tests must mock or stop before the real close/relaunch step.
+For the lifecycle panel, first verify that any active Codex/ChatGPT task or pending/running relay request disables “安全重启 Codex”. Simulate unsupported schema, partial sources, a full 50-row non-pinned result, an unknown status, stale inventory, and a non-Codex named-pipe owner; each case must keep restart disabled. Only under a separately explicit live-restart authorization, let every task become idle and click once: the window must acquire its intake gate, refresh inventory, send normal close, refuse force termination on timeout, and wait for normal exit before launching. Use the registered Windows app entry for Store builds and the verified executable for standalone builds. Confirm that the new process owns a visible window before reporting success. The source/unit tests must mock or stop before the real close/relaunch step.
 
 ## 12. Self-contained and clean-machine release
 
@@ -133,7 +133,7 @@ In a fresh Windows checkout or disposable VM, with Python available only for the
 
     python -m pip install -r requirements-build.txt
     python scripts\build_windows_release.py
-    python scripts\verify_windows_release.py dist\golden-finger-0.5.1
+    python scripts\verify_windows_release.py dist\golden-finger-0.5.2
 
 The verifier must recalculate every manifest hash, require the shared PyInstaller onedir layout and sibling `bin\golden-finger.runtime` directory, initialize `bin\golden-finger-mcp.exe`, and run `bin\GoldenFinger.exe --self-test-output ...` without opening the GUI. Broker and MCP must report the version from `release_metadata.VERSION` and the identical stamped `rel-…` build ID in self-contained mode; the Broker probe must successfully create a Windows Job Object. The package must also contain `bin\GoldenFingerSetup.exe`, complete original README assets, and installation instructions. Tests on Python 3.13 and 3.14 precede one canonical Python 3.13 build; tag publishing uses that same verified artifact.
 
@@ -155,7 +155,7 @@ The GitHub Actions `Windows release verification` workflow must pass from a clea
 After building, these checks use temporary installation roots, an isolated loopback Broker and current-user protected receipts. They never install into the user's existing root, modify Codex settings, authorize a real user action or execute a business command. The MCP check starts the real packaged connector twice to verify recovery across process restart and answers only synthetic, side-effect-free questions in its own isolated store.
 
 ```powershell
-$env:GOLDEN_FINGER_RELEASE_PACKAGE = (Resolve-Path dist/golden-finger-0.5.1).Path
+$env:GOLDEN_FINGER_RELEASE_PACKAGE = (Resolve-Path dist/golden-finger-0.5.2).Path
 python -m unittest discover -s tests -p test_release_enhancements.py -v
 python tests/verify_mcp_release.py --package "$env:GOLDEN_FINGER_RELEASE_PACKAGE"
 Remove-Item Env:GOLDEN_FINGER_RELEASE_PACKAGE
