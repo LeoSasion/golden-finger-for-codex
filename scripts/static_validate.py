@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import ast
+from graphlib import CycleError, TopologicalSorter
 import json
 from pathlib import Path
 import sys
-from release_metadata import VERSION
+from release_metadata import VERSION, sha256_file
 
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
@@ -182,16 +183,47 @@ def string_constants(tree: ast.AST) -> set[str]:
     }
 
 
+def validate_imports(trees: dict[str, ast.Module]) -> None:
+    """Check script dependencies without importing the GUI or starting services."""
+    modules = {Path(name).stem for name in trees}
+    graph = TopologicalSorter()
+    for name, tree in trees.items():
+        dependencies = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                dependencies.add(node.module)
+            elif isinstance(node, ast.Import):
+                dependencies.update(alias.name for alias in node.names)
+        graph.add(Path(name).stem, *(dependencies & modules))
+    try:
+        graph.prepare()
+    except CycleError as exc:
+        raise ValidationFailure("Circular script dependency: " + " -> ".join(exc.args[1])) from exc
+
+
 def validate_python_sources() -> None:
     trees: dict[str, ast.Module] = {}
+    sources: dict[str, str] = {}
     for path in PYTHON_SOURCES:
-        source = load_utf8(path)
+        sources[path.name] = load_utf8(path)
         try:
-            trees[path.name] = ast.parse(source, filename=str(path))
+            trees[path.name] = ast.parse(sources[path.name], filename=str(path))
         except SyntaxError as exc:
             raise ValidationFailure(f"{path} has invalid Python syntax: {exc}") from exc
 
-    broker_tree = trees["relay_broker.py"]
+    validate_imports(trees)
+    broker = sources["relay_broker.py"]
+    mcp = sources["relay_mcp_server.py"]
+    validate_broker(trees["relay_broker.py"], broker)
+    validate_execution(trees["relay_execution.py"], sources["relay_execution.py"])
+    validate_lifecycle(sources["codex_lifecycle.py"], mcp)
+    validate_launcher(trees["launch_relay.pyw"])
+    validate_mcp(trees["relay_mcp_server.py"], mcp)
+    validate_protocol(trees["relay_protocol.py"], sources["relay_protocol.py"])
+    require("har_" not in broker and "har_" not in mcp, "legacy request ID prefix returned")
+
+
+def validate_broker(broker_tree: ast.Module, broker_source: str) -> None:
     broker_attributes = {
         node.attr for node in ast.walk(broker_tree) if isinstance(node, ast.Attribute)
     }
@@ -218,8 +250,6 @@ def validate_python_sources() -> None:
         f"broker transport operation set drifted: {sorted(operations)}",
     )
     require("approve" not in operations, "transport must never expose approve")
-
-    broker_source = load_utf8(PLUGIN_ROOT / "scripts" / "relay_broker.py")
     for appearance_marker in (
         "BROKER_VERSION = PACKAGE_VERSION",
         'root.title("Codex金手指")',
@@ -304,9 +334,6 @@ def validate_python_sources() -> None:
             f"appearance/attention contract is missing {appearance_marker!r}",
         )
     require('text="保存设置"' not in broker_source, "manual policy save button returned")
-    execution_source = load_utf8(PLUGIN_ROOT / "scripts" / "relay_execution.py")
-    for marker in ("class WindowsJob", "JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE", "CREATE_SUSPENDED", "resume_initial_thread"):
-        require(marker in execution_source, f"contained execution is missing {marker!r}")
     require(
         "permission_label" not in broker_source,
         "the redundant privilege banner returned",
@@ -314,35 +341,6 @@ def validate_python_sources() -> None:
     require(
         "警告：窗口当前以管理员权限运行" not in broker_source,
         "the removed administrator warning returned",
-    )
-    lifecycle_source = load_utf8(PLUGIN_ROOT / "scripts" / "codex_lifecycle.py")
-    for lifecycle_marker in (
-        "APP_TOOLS_SCHEMA_VERSION = 4",
-        'tool.get("name") == "list_threads"',
-        'payload.get("pinnedThreads")',
-        '"inventory_truncated"',
-        "GetNamedPipeServerProcessId",
-        "is_codex_desktop_executable(server_executable)",
-        "def is_fresh(",
-        "PostMessageW(target.hwnd, 0x0010, 0, 0)",
-        "ShellExecuteW",
-        "未强制结束进程",
-    ):
-        require(
-            lifecycle_marker in lifecycle_source,
-            f"Codex lifecycle contract is missing {lifecycle_marker!r}",
-        )
-    lifecycle_lower = lifecycle_source.casefold()
-    require("sqlite" not in lifecycle_lower, "lifecycle code must not read Codex databases")
-    require("terminateprocess" not in lifecycle_lower, "Codex restart must never force-kill")
-    mcp_source_for_lifecycle = load_utf8(
-        PLUGIN_ROOT / "scripts" / "relay_mcp_server.py"
-    )
-    require(
-        "extract_codex_thread_id(" in mcp_source_for_lifecycle
-        and 'params.get("_meta")' in mcp_source_for_lifecycle
-        and 'os.environ.get("CODEX_THREAD_ID")' in mcp_source_for_lifecycle,
-        "MCP connector must pass host thread metadata to the lifecycle monitor",
     )
     render_detail = next(
         (
@@ -364,10 +362,22 @@ def validate_python_sources() -> None:
         and "client_instance_id" not in render_detail_source,
         "GUI must never display request claim capabilities or connector IDs",
     )
+    require(
+        '"reason_code": "relay_window_closed"' in broker_source,
+        "graceful window shutdown lacks a structured reason",
+    )
+    require(
+        "if server.store.is_stopping()" in broker_source,
+        "relay_health can falsely report healthy while the Broker is stopping",
+    )
 
+
+def validate_execution(tree: ast.Module, execution_source: str) -> None:
+    for marker in ("class WindowsJob", "JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE", "CREATE_SUSPENDED", "resume_initial_thread"):
+        require(marker in execution_source, f"contained execution is missing {marker!r}")
     popen_calls = [
         node
-        for node in ast.walk(trees["relay_execution.py"])
+        for node in ast.walk(tree)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == "Popen"
@@ -383,7 +393,36 @@ def validate_python_sources() -> None:
         "Popen shell must be False",
     )
 
-    launcher_tree = trees["launch_relay.pyw"]
+
+def validate_lifecycle(lifecycle_source: str, mcp_source: str) -> None:
+    for lifecycle_marker in (
+        "APP_TOOLS_SCHEMA_VERSION = 4",
+        'tool.get("name") == "list_threads"',
+        'payload.get("pinnedThreads")',
+        '"inventory_truncated"',
+        "GetNamedPipeServerProcessId",
+        "is_codex_desktop_executable(server_executable)",
+        "def is_fresh(",
+        "PostMessageW(target.hwnd, 0x0010, 0, 0)",
+        "ShellExecuteW",
+        "未强制结束进程",
+    ):
+        require(
+            lifecycle_marker in lifecycle_source,
+            f"Codex lifecycle contract is missing {lifecycle_marker!r}",
+        )
+    lifecycle_lower = lifecycle_source.casefold()
+    require("sqlite" not in lifecycle_lower, "lifecycle code must not read Codex databases")
+    require("terminateprocess" not in lifecycle_lower, "Codex restart must never force-kill")
+    require(
+        "extract_codex_thread_id(" in mcp_source
+        and 'params.get("_meta")' in mcp_source
+        and 'os.environ.get("CODEX_THREAD_ID")' in mcp_source,
+        "MCP connector must pass host thread metadata to the lifecycle monitor",
+    )
+
+
+def validate_launcher(launcher_tree: ast.Module) -> None:
     launcher_imports = {
         node.module for node in ast.walk(launcher_tree) if isinstance(node, ast.ImportFrom)
     }
@@ -408,21 +447,9 @@ def validate_python_sources() -> None:
     }
     require("open" not in launcher_names, "manual launcher must not write launcher state")
 
-    protocol_constants = string_constants(trees["relay_protocol.py"])
-    for required_fragment in (
-        "app-server",
-        "state_5.sqlite",
-        "session_index.jsonl",
-        "relay_broker.py",
-        "relay_mcp_server.py",
-        "--dangerously-bypass-approvals-and-sandbox",
-    ):
-        require(
-            required_fragment in protocol_constants,
-            f"protected boundary is missing {required_fragment!r}",
-        )
 
-    mcp_constants = string_constants(trees["relay_mcp_server.py"])
+def validate_mcp(tree: ast.Module, mcp_source: str) -> None:
+    mcp_constants = string_constants(tree)
     for tool_name in (
         "relay_health",
         "request_consent",
@@ -448,7 +475,6 @@ def validate_python_sources() -> None:
             polling_marker in mcp_constants,
             f"MCP polling directive is missing {polling_marker!r}",
         )
-    mcp_source = load_utf8(PLUGIN_ROOT / "scripts" / "relay_mcp_server.py")
     require(
         "SERVER_VERSION = PACKAGE_VERSION" in mcp_source,
         "MCP server version must share the package version constant",
@@ -477,16 +503,22 @@ def validate_python_sources() -> None:
             scope_marker in mcp_constants,
             f"MCP scope recovery is missing {scope_marker!r}",
         )
-    require(
-        '"reason_code": "relay_window_closed"' in broker_source,
-        "graceful window shutdown lacks a structured reason",
-    )
-    require(
-        "if server.store.is_stopping()" in broker_source,
-        "relay_health can falsely report healthy while the Broker is stopping",
-    )
 
-    protocol_source = load_utf8(PLUGIN_ROOT / "scripts" / "relay_protocol.py")
+
+def validate_protocol(tree: ast.Module, protocol_source: str) -> None:
+    protocol_constants = string_constants(tree)
+    for required_fragment in (
+        "app-server",
+        "state_5.sqlite",
+        "session_index.jsonl",
+        "relay_broker.py",
+        "relay_mcp_server.py",
+        "--dangerously-bypass-approvals-and-sandbox",
+    ):
+        require(
+            required_fragment in protocol_constants,
+            f"protected boundary is missing {required_fragment!r}",
+        )
     require("PROTOCOL_VERSION = 9" in protocol_source, "relay protocol version must be 9")
     require(
         'PACKAGE_VERSION = VERSION' in protocol_source,
@@ -510,10 +542,6 @@ def validate_python_sources() -> None:
         'REQUEST_ID_PREFIX = "gfr_"' in protocol_source
         and 'CLAIM_TOKEN_PREFIX = "gfcap_"' in protocol_source,
         "request claim prefixes drifted",
-    )
-    require(
-        "har_" not in broker_source and "har_" not in mcp_source,
-        "legacy request ID prefix returned",
     )
     require(
         "DEFAULT_APPROVAL_EXPIRY_SECONDS = 9_000" in protocol_source,
@@ -546,6 +574,15 @@ def validate_python_sources() -> None:
         "derived approval lifetime must allow the 10-second minimum product",
     )
 
+
+def validate_documentation() -> None:
+    # Update this pin only when the owner explicitly supplies a replacement.
+    hero = PLUGIN_ROOT / "assets" / "readme-hero.png"
+    require(
+        hero.is_file() and sha256_file(hero)
+        == "ab98cad7c2d6f75f234888d22b7a181be1575708d75d5a92ef92a25f71b6d8e9",
+        "README hero bytes changed. Restore the user-supplied original unless explicitly replaced.",
+    )
     readme = load_utf8(PLUGIN_ROOT / "README.md")
     hero_position = readme.find("assets/readme-hero.png")
     title_position = readme.find("# Codex金手指")
@@ -604,7 +641,31 @@ def validate_python_sources() -> None:
         "不能在 Codex 回合结束后后台监测",
     ):
         require(ui_marker in technical_guide, f"Technical UI guidance is missing {ui_marker!r}")
+    scope_reference = load_utf8(
+        PLUGIN_ROOT
+        / "skills"
+        / "golden-finger"
+        / "references"
+        / "scope-lifecycle.md"
+    )
+    for scope_marker in (
+        "once",
+        "task",
+        "project",
+        "global",
+        "golden-finger-scope:start",
+        "AGENTS.override.md",
+        "personal/global Codex plugin environment",
+        "scope_recovery.must_ask_user=true",
+        "cannot resume an old in-memory request",
+    ):
+        require(
+            scope_marker in scope_reference,
+            f"scope lifecycle reference is missing {scope_marker!r}",
+        )
 
+
+def validate_release_workflow() -> None:
     build_source = load_utf8(PLUGIN_ROOT / "scripts" / "build_windows_release.py")
     verify_source = load_utf8(PLUGIN_ROOT / "scripts" / "verify_windows_release.py")
     workflow = load_utf8(
@@ -643,29 +704,6 @@ def validate_python_sources() -> None:
         "clean Windows release workflow is incomplete",
     )
 
-    scope_reference = load_utf8(
-        PLUGIN_ROOT
-        / "skills"
-        / "golden-finger"
-        / "references"
-        / "scope-lifecycle.md"
-    )
-    for scope_marker in (
-        "once",
-        "task",
-        "project",
-        "global",
-        "golden-finger-scope:start",
-        "AGENTS.override.md",
-        "personal/global Codex plugin environment",
-        "scope_recovery.must_ask_user=true",
-        "cannot resume an old in-memory request",
-    ):
-        require(
-            scope_marker in scope_reference,
-            f"scope lifecycle reference is missing {scope_marker!r}",
-        )
-
 
 def validate_utf8_tree() -> None:
     for path in PLUGIN_ROOT.rglob("*"):
@@ -690,11 +728,13 @@ def main() -> int:
         validate_skill_metadata()
         validate_manifest()
         validate_python_sources()
+        validate_documentation()
+        validate_release_workflow()
     except ValidationFailure as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 1
     print(
-        "PASS: manifest, Skill metadata, UTF-8, Python syntax, polling contract, "
+        "PASS: manifest, Skill metadata, UTF-8, Python syntax and imports, README hero, polling contract, "
         "window-policy sync, request claiming, scope recovery, transport boundary, appearance/attention contract, "
         "manual launcher, and shell=False"
     )
