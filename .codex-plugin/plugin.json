@@ -1,7 +1,7 @@
 {
   "name": "golden-finger",
-  "version": "0.5.2",
-  "description": "Golden Finger for Codex — semantic confirmations, original-first-option answers, one-time consent and exact local command execution for the Yes工程师 workflow.",
+  "version": "0.6.0",
+  "description": "Golden Finger for Codex — semantic confirmations, ordered single-select answers, one-time consent and exact local command execution for the Yes工程师 workflow.",
   "author": {
     "name": "Golden Finger for Codex Project"
   },
@@ -9,7 +9,7 @@
   "interface": {
     "displayName": "Codex金手指",
     "shortDescription": "人机授权中继：Yes工程师的一键确认与命令授权窗口",
-    "longDescription": "Codex金手指（Golden Finger for Codex）是 Yes工程师的人机授权中继。它按完整语义把普通确认、审批和有序选项问询交给独立窗口，不依赖关键词或源参数类型；同意选择原始第一项。窗口冻结并显示问题、选项及按钮映射，返回结构化答案、单次授权或执行精确命令。支持用户点击和窗口配置的自动审批，自动回执不代表人工点击；当前 Codex 回合持续轮询到终态。",
+    "longDescription": "Codex金手指（Golden Finger for Codex）是 Yes工程师的人机授权中继。它按完整语义把普通确认、审批和有序选项问询交给独立窗口，不依赖关键词或源参数类型；同意选择原始第一项，也可点「选其他」手动提交任意原始选项。窗口冻结并显示问题、选项及按钮映射，返回结构化答案、单次授权或执行精确命令。支持用户点击和窗口配置的自动审批，自动回执不代表人工点击；当前 Codex 回合持续轮询到终态。",
     "developerName": "Golden Finger for Codex Project",
     "category": "Productivity",
     "capabilities": [
@@ -29,7 +29,7 @@
       "Self-contained Windows EXE release build and clean-machine verification",
       "Semantic yes/no and ordered single-select question routing, independent of keywords and source parameter types",
       "Project-only routing with first activation, unbinding, and structured window recovery",
-      "Typed answers preserving original question, negation, option IDs and first-option order",
+      "Typed answers preserving original question, negation, option IDs and order, with a manual option picker",
       "Actionable first-success guide and sanitized Agent repair prompts",
       "Claim-bound connector receipts without claiming host Agent progress",
       "Compact decision view, stable interaction selection and isolated practice mode"
