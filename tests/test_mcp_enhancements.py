@@ -108,6 +108,43 @@ class StoreWaitingTests(unittest.TestCase):
             self.store.submit("consent", payload("replacement-history-0001"), CLIENT)
         self.assertEqual(self.store._recovery_claims, {})
 
+    def test_expired_history_releases_all_recovery_slots_before_next_submit(self):
+        store = broker.RequestStore(elevated=False)
+        data = payload()
+        digest = canonical_hash({"kind": "consent", "payload": data})
+        tokens = ["gfrc_" + char * 43 for char in "abc"]
+        with patch.object(broker, "MAX_RETAINED_REQUESTS", 1), patch.object(
+            broker.time, "monotonic", return_value=1000
+        ) as clock:
+            first, _, claim = store.submit("consent", data, CLIENT, recovery_token=tokens[0], payload_hash=digest)
+            _, replay, _ = store.submit("consent", data, CLIENT, recovery_token=tokens[1], payload_hash=digest)
+            self.assertTrue(replay)
+            store.cancel(first["request_id"], claim)
+            with self.assertRaisesRegex(RelayError, "capacity"):
+                store.submit("consent", data, CLIENT, recovery_token=tokens[2], payload_hash=digest)
+            clock.return_value += broker.TERMINAL_RETENTION_SECONDS
+            current, replay, _ = store.submit("consent", data, CLIENT, recovery_token=tokens[2], payload_hash=digest)
+            self.assertFalse(replay)
+            self.assertNotEqual(first["request_id"], current["request_id"])
+            for token in tokens[:2]:
+                with self.assertRaises(RelayError) as caught:
+                    store.recover(token, digest)
+                self.assertEqual(caught.exception.code, "recovery_not_found")
+            self.assertEqual(store.recover(tokens[2], digest)["request"]["state"], "pending")
+
+    def test_expired_recovery_replay_never_submits_new_work(self):
+        data = payload("expired-replay-0001")
+        digest = canonical_hash({"kind": "consent", "payload": data})
+        with patch.object(broker.time, "monotonic", return_value=1000) as clock:
+            result, _, claim = self.store.submit("consent", data, CLIENT, recovery_token=CAPABILITY, payload_hash=digest)
+            self.store.cancel(result["request_id"], claim)
+            clock.return_value += broker.TERMINAL_RETENTION_SECONDS
+            with self.assertRaises(RelayError) as caught:
+                self.store.submit("consent", data, CLIENT, recovery_token=CAPABILITY, payload_hash=digest)
+            self.assertEqual(caught.exception.code, "recovery_not_found")
+            self.assertEqual(self.store.active_counts(), (1, 0))
+            self.assertEqual(self.store.status(self.request_id, self.claim)["state"], "pending")
+
 
 @unittest.skipUnless(os.name == "nt", "Current-user journal uses Windows DPAPI")
 class RecoveryAndToolTests(unittest.TestCase):

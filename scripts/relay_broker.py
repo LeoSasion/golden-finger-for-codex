@@ -1950,21 +1950,31 @@ class RequestStore:
                 self._execution_slots.pop(request_id, None)
                 self._schedule_execution_locked()
 
-    def _trim_history_locked(self) -> None:
-        """Cap retained payloads as well as visible history; never evict live work."""
-        while len(self._records) >= MAX_RETAINED_REQUESTS:
-            removable = next(
-                (key for key, record in self._records.items() if record.state in TERMINAL_STATES),
-                None,
-            )
-            if removable is None:
-                raise RelayError("queue_full", "The retained request capacity has been reached.")
-            record = self._records.pop(removable)
+    def _discard_history_locked(self, request_ids: list[str]) -> None:
+        """Remove terminal records and both lookup indexes in one locked batch."""
+        for request_id in request_ids:
+            record = self._records.pop(request_id)
             key = (record.client_instance_id, str(record.frozen["idempotency_key"]))
-            if self._idempotency.get(key) == removable:
+            if self._idempotency.get(key) == request_id:
                 del self._idempotency[key]
-            self._recovery_claims = {key: value for key, value in self._recovery_claims.items() if value[1] != removable}
-            self._mark_gui_changed_locked()
+        self._recovery_claims = {
+            key: value for key, value in self._recovery_claims.items() if value[1] in self._records
+        }
+        self._mark_gui_changed_locked()
+
+    def _trim_history_locked(self) -> None:
+        """Make room for a submission, oldest terminal request first."""
+        needed = len(self._records) + 1 - MAX_RETAINED_REQUESTS
+        if needed <= 0:
+            return
+        removable = []
+        for request_id, record in self._records.items():
+            if record.state in TERMINAL_STATES:
+                removable.append(request_id)
+                if len(removable) == needed:
+                    self._discard_history_locked(removable)
+                    return
+        raise RelayError("queue_full", "The retained request capacity has been reached.")
 
     def audit_snapshot(self) -> list[dict[str, Any]]:
         """Return an explicit-export summary without command text, output or tokens."""
@@ -2089,63 +2099,34 @@ class RequestStore:
         frozen["request_hash"] = canonical_hash(frozen)
         return frozen
 
-    @staticmethod
-    def _expire_pending_locked(record: RequestRecord, *, message: str) -> None:
-        now = time.monotonic()
-        record.state = "expired"
-        record.updated_at = iso_timestamp()
-        record.terminal_monotonic = now
-        record.result = {
-            "decision": "expired",
-            "message": message,
-        }
-
     def _expire_locked(self) -> None:
         now = time.monotonic()
         if now < self._next_expiry_check_monotonic:
             return
         changed = False
         next_check = float("inf")
-        for record in self._records.values():
+        removable = []
+        for request_id, record in self._records.items():
             if record.state == "pending" and now >= record.expires_monotonic:
-                self._expire_pending_locked(
-                    record,
-                    message="The request expired before a human decision.",
-                )
+                record.state = "expired"
+                record.updated_at = iso_timestamp()
+                record.terminal_monotonic = now
+                record.result = {
+                    "decision": "expired",
+                    "message": "The request expired before a human decision.",
+                }
                 changed = True
             if record.state == "pending":
                 next_check = min(next_check, record.expires_monotonic)
             elif record.terminal_monotonic is not None:
-                next_check = min(
-                    next_check,
-                    record.terminal_monotonic + TERMINAL_RETENTION_SECONDS,
-                )
-        removable = [
-            request_id
-            for request_id, record in self._records.items()
-            if record.terminal_monotonic is not None
-            and now - record.terminal_monotonic >= TERMINAL_RETENTION_SECONDS
-        ]
-        for request_id in removable:
-            record = self._records.pop(request_id)
-            key = (
-                record.client_instance_id,
-                str(record.frozen["idempotency_key"]),
-            )
-            if self._idempotency.get(key) == request_id:
-                del self._idempotency[key]
+                deadline = record.terminal_monotonic + TERMINAL_RETENTION_SECONDS
+                if now >= deadline:
+                    removable.append(request_id)
+                else:
+                    next_check = min(next_check, deadline)
         if removable:
-            self._recovery_claims = {key: value for key, value in self._recovery_claims.items() if value[1] in self._records}
-            next_check = float("inf")
-            for record in self._records.values():
-                if record.state == "pending":
-                    next_check = min(next_check, record.expires_monotonic)
-                elif record.terminal_monotonic is not None:
-                    next_check = min(
-                        next_check,
-                        record.terminal_monotonic + TERMINAL_RETENTION_SECONDS,
-                    )
-        if changed or removable:
+            self._discard_history_locked(removable)
+        elif changed:
             self._mark_gui_changed_locked(expiry_changed=False)
         self._next_expiry_check_monotonic = next_check
 
@@ -2174,12 +2155,11 @@ class RequestStore:
         )[:12]
         frozen["request_hash"] = canonical_hash(frozen)
         with self._condition:
-            self._recovery_claims = {
-                key: value for key, value in self._recovery_claims.items() if value[1] in self._records
-            }
+            # A known retry must recover or fail, even if it expires during lookup.
             if recovery_key in self._recovery_claims:
                 recovered = self._recover_locked(recovery_key, payload_hash)
                 return recovered["request"], True, recovered["claim_token"]
+            self._expire_locked()
             if recovery_key is not None and len(self._recovery_claims) >= MAX_RETAINED_REQUESTS * 2:
                 raise RelayError("recovery_capacity", "The retained recovery capability capacity is full.")
             if self._shutting_down:
@@ -2189,7 +2169,6 @@ class RequestStore:
                     "broker_restarting_codex",
                     "Codex restart preparation is in progress; new requests are temporarily paused.",
                 )
-            self._expire_locked()
             idempotency_key = str(frozen["idempotency_key"])
             idempotency_scope = (normalized_client_instance_id, idempotency_key)
             existing_id = self._idempotency.get(idempotency_scope)
@@ -2318,7 +2297,7 @@ class RequestStore:
             bounded_wait = requested_wait
             if record.state == "pending" and bounded_wait > 0:
                 record.pending_polls_used += 1
-                self._mark_gui_changed_locked()
+                self._mark_gui_changed_locked(expiry_changed=False)
             deadline = time.monotonic() + bounded_wait
             while record.state in ACTIVE_STATES and not self._shutting_down:
                 remaining = deadline - time.monotonic()
