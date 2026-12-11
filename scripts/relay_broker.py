@@ -26,7 +26,6 @@ import socketserver
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import tomllib
@@ -40,8 +39,10 @@ from tkinter import font as tkfont, messagebox, ttk, filedialog
 # Release inventories are exact; source entrypoints must not add bytecode files.
 sys.dont_write_bytecode = True
 
-from relay_diagnostics import read_plugin_configuration, format_diagnostics
-from relay_preferences import load_preferences, save_preferences
+from relay_diagnostics import (
+    find_shortcuts, format_diagnostics, read_plugin_cache, read_plugin_configuration,
+)
+from relay_preferences import load_preferences, save_preferences, write_preference_text
 from relay_tray import TrayBridge
 
 try:
@@ -81,6 +82,7 @@ from relay_protocol import (
     canonical_hash,
     claim_fingerprint,
     endpoint_directory,
+    endpoint_path,
     fingerprint_executable,
     fit_wire_response,
     verify_script_dependencies,
@@ -577,7 +579,7 @@ def read_codex_theme_preference(config_path: Path | None = None) -> str:
     try:
         with path.open("rb") as handle:
             config = tomllib.load(handle)
-    except (OSError, tomllib.TOMLDecodeError):
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         return "system"
     desktop = config.get("desktop")
     candidates: list[object] = []
@@ -693,41 +695,16 @@ def load_ui_settings(path: Path | None = None) -> dict[str, Any]:
 
 
 def save_ui_settings(settings: dict[str, Any], path: Path | None = None) -> None:
-    destination = path or ui_settings_path()
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary_name = tempfile.mkstemp(
-        prefix="ui-settings-",
-        suffix=".tmp",
-        dir=destination.parent,
-        text=True,
+    values = {
+        "sound_enabled": bool(settings.get("sound_enabled", True)),
+        "auto_approve_wait_seconds": parse_auto_approve_wait_seconds(
+            settings.get("auto_approve_wait_seconds", DEFAULT_AUTO_APPROVE_WAIT_SECONDS)
+        ),
+    }
+    write_preference_text(
+        path or ui_settings_path(),
+        json.dumps(values, ensure_ascii=True, separators=(",", ":"), sort_keys=True) + "\n",
     )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            json.dump(
-                {
-                    "sound_enabled": bool(settings.get("sound_enabled", True)),
-                    "auto_approve_wait_seconds": parse_auto_approve_wait_seconds(
-                        settings.get("auto_approve_wait_seconds", DEFAULT_AUTO_APPROVE_WAIT_SECONDS)
-                    ),
-                },
-                handle,
-                ensure_ascii=True,
-                separators=(",", ":"),
-                sort_keys=True,
-            )
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        try:
-            os.chmod(temporary_name, 0o600)
-        except OSError:
-            pass
-        os.replace(temporary_name, destination)
-    finally:
-        try:
-            os.unlink(temporary_name)
-        except FileNotFoundError:
-            pass
 
 
 def acrylic_gradient_color(color: str, opacity: float) -> int:
@@ -1411,6 +1388,13 @@ class CircularButton(tk.Button):
             self._native_subclass_callback = None
             self._native_subclass_installed = False
 
+    @staticmethod
+    def _queue_native_drain(owner: tk.Misc, delay_ms: int) -> None:
+        # An invocation can enable the next button and schedule a drain itself.
+        if getattr(owner, "_golden_finger_native_drain_job", None) is None:
+            job = owner.after(delay_ms, CircularButton._drain_native_invoke_group, owner)
+            setattr(owner, "_golden_finger_native_drain_job", job)
+
     def _schedule_native_invoke_drain(self) -> None:
         if self._destroyed or not self._native_subclass_installed:
             return
@@ -1422,14 +1406,7 @@ class CircularButton(tk.Button):
                 setattr(owner, "_golden_finger_native_buttons", members)
             members.add(self)
             self._native_drain_owner = owner
-            if getattr(owner, "_golden_finger_native_drain_job", None) is None:
-                job = owner.after(
-                    BUTTON_NATIVE_ACTIVE_DRAIN_MS,
-                    lambda current_owner=owner: CircularButton._drain_native_invoke_group(
-                        current_owner
-                    ),
-                )
-                setattr(owner, "_golden_finger_native_drain_job", job)
+            self._queue_native_drain(owner, BUTTON_NATIVE_ACTIVE_DRAIN_MS)
         except tk.TclError:
             self._native_drain_owner = None
 
@@ -1443,13 +1420,8 @@ class CircularButton(tk.Button):
             job = getattr(owner, "_golden_finger_native_drain_job", None)
             if job is not None:
                 owner.after_cancel(job)
-            job = owner.after(
-                BUTTON_NATIVE_ACTIVE_DRAIN_MS,
-                lambda current_owner=owner: CircularButton._drain_native_invoke_group(
-                    current_owner
-                ),
-            )
-            setattr(owner, "_golden_finger_native_drain_job", job)
+                setattr(owner, "_golden_finger_native_drain_job", None)
+            self._queue_native_drain(owner, BUTTON_NATIVE_ACTIVE_DRAIN_MS)
         except tk.TclError:
             pass
 
@@ -1469,13 +1441,7 @@ class CircularButton(tk.Button):
                     if any(button._enabled for button in members)
                     else BUTTON_NATIVE_IDLE_DRAIN_MS
                 )
-                job = owner.after(
-                    delay_ms,
-                    lambda current_owner=owner: CircularButton._drain_native_invoke_group(
-                        current_owner
-                    ),
-                )
-                setattr(owner, "_golden_finger_native_drain_job", job)
+                CircularButton._queue_native_drain(owner, delay_ms)
         except tk.TclError:
             try:
                 setattr(owner, "_golden_finger_native_drain_job", None)
@@ -3171,72 +3137,11 @@ def collect_install_diagnostics(
     if codex_home is None:
         configured_home = os.environ.get("CODEX_HOME")
         codex_home = Path(configured_home) if configured_home else Path.home() / ".codex"
-    resolved_codex_home = codex_home
-    resolved_codex_home = resolved_codex_home.expanduser().resolve()
+    resolved_codex_home = codex_home.expanduser().resolve()
     config_path = resolved_codex_home / "config.toml"
     configured, config_entries, config_error = read_plugin_configuration(config_path)
-
-    cache_root = resolved_codex_home / "plugins" / "cache"
-    cached: list[dict[str, Any]] = []
-    cache_errors: list[str] = []
-    try:
-        plugin_roots = sorted(cache_root.glob("*/golden-finger")) if cache_root.is_dir() else []
-    except OSError:
-        plugin_roots = []
-        cache_errors.append("插件缓存目录无法读取；缓存检测结果可能不完整。")
-    for plugin_root in plugin_roots:
-        marketplace = plugin_root.parent.name
-        try:
-            version_paths = sorted(plugin_root.iterdir())
-        except OSError:
-            cache_errors.append(f"{marketplace} 的金手指缓存目录无法读取。")
-            continue
-        for version_path in version_paths:
-            try:
-                if not version_path.is_dir():
-                    continue
-                build_path = version_path / "BUILD-ID.txt"
-                build_id: str | None = None
-                if build_path.is_file():
-                    try:
-                        with build_path.open("rb") as handle:
-                            raw_id = handle.read(129)
-                        build_id = raw_id.decode("ascii").strip()
-                        if len(raw_id) > 128 or not (
-                            build_id.startswith(("src-", "rel-"))
-                            and len(build_id) == 28
-                            and all(char in "0123456789abcdef" for char in build_id[4:])
-                        ):
-                            build_id = "(invalid)"
-                    except (OSError, UnicodeError):
-                        build_id = "(unreadable)"
-                cached.append(
-                    {
-                        "marketplace": marketplace,
-                        "version": version_path.name,
-                        "build_id": build_id,
-                        "path": str(version_path),
-                    }
-                )
-            except OSError:
-                cache_errors.append(f"{marketplace} 的一个缓存版本无法检查。")
-
-    shortcut_roots = [Path.home() / "Desktop"]
-    roaming = os.environ.get("APPDATA")
-    if roaming:
-        shortcut_roots.append(
-            Path(roaming) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
-        )
-    shortcuts: list[str] = []
-    for root in shortcut_roots:
-        if not str(root) or not root.is_dir():
-            continue
-        for candidate in root.glob("*Codex*金手指*.lnk"):
-            shortcuts.append(str(candidate.resolve()))
-        for candidate in root.glob("*Golden*Finger*.lnk"):
-            resolved = str(candidate.resolve())
-            if resolved not in shortcuts:
-                shortcuts.append(resolved)
+    cached, cache_errors = read_plugin_cache(resolved_codex_home)
+    endpoint = endpoint_path()
 
     runtime_mode = "self-contained-exe" if getattr(sys, "frozen", False) else "python-source"
     executable_path = Path(sys.executable).resolve()
@@ -3269,8 +3174,8 @@ def collect_install_diagnostics(
         "broker_elevated": is_elevated(),
         "job_object_available": job_available,
         "job_object_error": job_error,
-        "endpoint_path": str((endpoint_directory() / "endpoint.json").resolve()),
-        "endpoint_present": (endpoint_directory() / "endpoint.json").is_file(),
+        "endpoint_path": str(endpoint.resolve()),
+        "endpoint_present": endpoint.is_file(),
         "companion_mcp_executable": (
             str(companion_path) if runtime_mode == "self-contained-exe" else None
         ),
@@ -3286,7 +3191,7 @@ def collect_install_diagnostics(
         "cache_scan_errors": cache_errors,
         "exact_version_cached": exact_version_cached,
         "exact_build_cached": exact_build_cached,
-        "shortcuts": shortcuts,
+        "shortcuts": find_shortcuts(),
         "last_connector": last_connector,
         "component_match": (
             last_connector is not None
@@ -5868,6 +5773,9 @@ class RelayWindow(ExperienceUI):
         except OSError:
             self._show_modal_message(messagebox.showerror, "导出失败", "无法写入所选文件。", parent=self.root)
 
+    def _diagnostic_snapshot(self) -> dict[str, Any]:
+        return collect_install_diagnostics(self.server)
+
     def show_diagnostics(self) -> None:
         existing = self._diagnostic_window
         if existing is not None:
@@ -5879,9 +5787,7 @@ class RelayWindow(ExperienceUI):
                     return
             except tk.TclError:
                 pass
-        rendered = format_install_diagnostics(
-            collect_install_diagnostics(self.server)
-        )
+        rendered = format_install_diagnostics(self._diagnostic_snapshot())
         window = tk.Toplevel(self.root)
         self._diagnostic_window = window
         window.title("Codex金手指 · 接入检查")
@@ -5929,7 +5835,7 @@ class RelayWindow(ExperienceUI):
 
         def refresh_snapshot() -> None:
             nonlocal rendered
-            rendered = format_install_diagnostics(collect_install_diagnostics(self.server))
+            rendered = format_install_diagnostics(self._diagnostic_snapshot())
             text_widget.configure(state=tk.NORMAL)
             text_widget.delete("1.0", tk.END)
             text_widget.insert("1.0", rendered)

@@ -1347,6 +1347,27 @@ class AppearanceTests(unittest.TestCase):
         finally:
             root.destroy()
 
+    @unittest.skipUnless(os.name == "nt", "Native button semantics are Windows-only")
+    def test_native_action_reenabling_a_button_keeps_one_drain_timer(self) -> None:
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            def enable_again():
+                button.set_state(tk.DISABLED)
+                button.set_state(tk.NORMAL)
+
+            button = CircularButton(root, text="Test", command=enable_again, variant="primary", diameter=120)
+            root.after_cancel(root._golden_finger_native_drain_job)
+            before = set(root.tk.call("after", "info"))
+            button._native_invoke_pending = True
+            CircularButton._drain_native_invoke_group(root)
+            added = set(root.tk.call("after", "info")) - before
+            self.assertEqual(added, {root._golden_finger_native_drain_job})
+            button.destroy()
+            self.assertEqual(set(root.tk.call("after", "info")), before)
+        finally:
+            root.destroy()
+
     def test_circular_button_has_antialiased_edges_and_three_interaction_states(self) -> None:
         self.assertEqual(antialiased_circle_coverage(10.0, 10.0), 0.5)
         self.assertEqual(antialiased_circle_coverage(9.0, 10.0), 1.0)

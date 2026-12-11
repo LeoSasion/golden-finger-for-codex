@@ -15,6 +15,15 @@ import test_contract as contracts
 
 
 class DiagnosticsTests(unittest.TestCase):
+    def test_invalid_config_encoding_keeps_theme_and_diagnostics_available(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "config.toml"
+            path.write_bytes(b"\xff\xfe\x00")
+            self.assertEqual(contracts.read_codex_theme_preference(path), "system")
+            snapshot = collect_install_diagnostics(codex_home=Path(folder))
+            self.assertIsNone(snapshot["plugin_enabled"])
+            self.assertTrue(snapshot["plugin_config_error"])
+
     def test_non_ascii_cached_build_id_does_not_break_diagnostics(self):
         with tempfile.TemporaryDirectory() as folder:
             cache = Path(folder) / "plugins" / "cache" / "personal" / "golden-finger" / "0.2.0"
@@ -76,6 +85,21 @@ class DiagnosticsTests(unittest.TestCase):
             save_preferences(path, {"raise_on_request": False, "auto_approve_wait_seconds": 0})
             self.assertFalse(load_preferences(path)["raise_on_request"])
             self.assertNotIn("auto_approve_wait_seconds", json.loads(path.read_text()))
+
+    def test_failed_replacement_preserves_both_preference_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            view, policy = root / "window-preferences.json", root / "ui-settings.json"
+            save_preferences(view, {"compact_mode": True})
+            contracts.save_ui_settings({"auto_approve_wait_seconds": 0}, policy)
+            before = {path.name: path.read_bytes() for path in root.iterdir()}
+            with patch("relay_preferences.os.replace", side_effect=PermissionError("fixture")):
+                with self.assertRaises(PermissionError):
+                    save_preferences(view, {"compact_mode": False})
+                with self.assertRaises(PermissionError):
+                    contracts.save_ui_settings({"auto_approve_wait_seconds": 10}, policy)
+            self.assertEqual({path.name: path.read_bytes() for path in root.iterdir()}, before)
+            self.assertEqual(contracts.load_ui_settings(policy)["auto_approve_wait_seconds"], 0)
 
     def test_running_stop_requires_confirmation_and_targets_only_selected_request(self):
         with contracts.AppearanceTests.hidden_relay() as window:
