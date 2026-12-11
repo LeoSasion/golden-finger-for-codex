@@ -62,6 +62,7 @@ MAX_POLL_WAIT_SECONDS = 900
 MIN_PENDING_POLL_CYCLES = 10
 DEFAULT_PENDING_POLL_CYCLES = 10
 MAX_PENDING_POLL_CYCLES = 10
+ACTIVE_STATES = frozenset({"pending", "running"})
 TERMINAL_STATES = {
     "answered",
     "approved",

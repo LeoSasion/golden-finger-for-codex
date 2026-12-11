@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import relay_broker as broker
 import relay_mcp_server as mcp
 import relay_recovery as recovery
-from relay_protocol import RelayError, canonical_hash, json_ascii, MAX_WIRE_BYTES
+from relay_protocol import COMMAND_FIELDS, MAX_RESPONSE_FILES, RelayError, canonical_hash, json_ascii, MAX_WIRE_BYTES
 
 THREAD = "01a0382e-9681-7082-b7a6-62884a6da9da"
 OTHER_THREAD = "01a0382e-9681-7082-b7a6-62884a6da9db"
@@ -80,7 +80,7 @@ class StoreWaitingTests(unittest.TestCase):
                 self.assertEqual(result["state"], expected)
 
     def test_wait_rejects_nonfinite_and_out_of_range(self):
-        for value in (float("nan"), float("inf"), -1, 901, True):
+        for value in (float("nan"), float("inf"), -1, 901, 10**400, True):
             with self.subTest(value=value), self.assertRaises(RelayError):
                 self.store.wait(self.request_id, self.claim, value)
 
@@ -351,6 +351,30 @@ class RecoveryAndToolTests(unittest.TestCase):
         wrapped = mcp.mcp_tool_result(page, rpc_request_id="x" * 250)
         self.assertEqual(wrapped["structuredContent"]["text"], page["text"])
         self.assertLess(len(json_ascii({"jsonrpc": "2.0", "id": "x" * 250, "result": wrapped})), MAX_WIRE_BYTES)
+
+    def test_preflight_schema_matches_command_fields_and_forwards_timeout(self):
+        properties = {tool["name"]: tool["inputSchema"]["properties"] for tool in mcp.TOOLS}
+        preview = properties["preflight_command"]
+        command = properties["request_command_execution"]
+        self.assertEqual(set(preview), COMMAND_FIELDS)
+        self.assertEqual(preview, {name: command[name] for name in COMMAND_FIELDS})
+        self.assertEqual(preview["response_files"]["maxItems"], MAX_RESPONSE_FILES)
+        args = {"executable": "python", "working_directory": "D:/fixture", "arguments": [], "timeout_seconds": 5}
+        self.assertEqual(mcp.call_tool("preflight_command", args)["preflight"], args)
+        with self.assertRaises(RelayError):
+            mcp.call_tool("preflight_command", {**args, "wait_seconds": 0})
+
+    def test_recovered_window_close_has_same_guidance_as_wait(self):
+        first = self.submit()
+        self.store.shutdown()
+        recovered = mcp.call_tool("recover_authorization", first["recovery"], codex_thread_id=THREAD)
+        waited = mcp.call_tool("wait_for_authorization", first["polling"]["next_arguments"], codex_thread_id=THREAD)
+        self.assertTrue(recovered["polling"]["terminal"])
+        self.assertNotIn("next_arguments", recovered["polling"])
+        self.assertEqual(recovered["scope_recovery"]["reason_code"], "relay_window_closed")
+        for field in ("polling", "continuation", "scope_recovery"):
+            self.assertEqual(recovered[field], waited[field])
+        self.assertEqual(sum(op == "submit" for op, _ in self.calls), 1)
 
 
 class ProgressTests(unittest.TestCase):

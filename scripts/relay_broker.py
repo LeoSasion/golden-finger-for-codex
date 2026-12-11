@@ -63,6 +63,8 @@ from relay_decisions import decision_result, decision_summary, decision_detail
 from relay_experience import CHAT_TEST_PROMPT, PracticeSession, delivery_copy, question_presentation, repair_prompt
 from relay_experience_ui import ExperienceUI
 from relay_protocol import (
+    ACTIVE_STATES,
+    MAX_POLL_WAIT_SECONDS,
     preflight_command,
     DEFAULT_PENDING_POLL_CYCLES,
     DEFAULT_POLL_WAIT_SECONDS,
@@ -122,7 +124,6 @@ RESPONSIVE_LAYOUT_DEBOUNCE_MS = 80
 UI_SETTINGS_FILENAME = "ui-settings.json"
 DEFAULT_AUTO_APPROVE_WAIT_SECONDS = 5
 MAX_AUTO_APPROVE_WAIT_SECONDS = 3_600
-ACTIVE_STATES = {"pending", "running"}
 
 
 @dataclass(frozen=True)
@@ -2291,10 +2292,9 @@ class RequestStore:
             raise RelayError("invalid_wait", "wait_seconds must be a number.")
         with self._condition:
             record = self._get_claimed_locked(request_id, claim_token)
-            requested_wait = float(wait_seconds)
-            if not math.isfinite(requested_wait) or not 0 <= requested_wait <= 900:
-                raise RelayError("invalid_wait", "wait_seconds must be between 0 and 900.")
-            bounded_wait = requested_wait
+            if not 0 <= wait_seconds <= MAX_POLL_WAIT_SECONDS:
+                raise RelayError("invalid_wait", f"wait_seconds must be between 0 and {MAX_POLL_WAIT_SECONDS}.")
+            bounded_wait = float(wait_seconds)
             if record.state == "pending" and bounded_wait > 0:
                 record.pending_polls_used += 1
                 self._mark_gui_changed_locked(expiry_changed=False)
