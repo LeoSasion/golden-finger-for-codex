@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import build_windows_release as builder
 import install_release as installer
 from release_metadata import MANIFEST_SCHEMA_VERSION, VERSION, sha256_file, source_build_id
-from verify_windows_release import verify_package
+from verify_windows_release import _probe_executable, verify_package
 
 
 def fixture_package(directory: Path, build: str = "a" * 24) -> Path:
@@ -59,6 +59,28 @@ def fixture_package(directory: Path, build: str = "a" * 24) -> Path:
 
 
 class ReleaseWorkflowTests(unittest.TestCase):
+    def test_executable_probes_require_the_declared_protocol(self) -> None:
+        manifest = {"version": VERSION, "build_id": "rel-" + "f" * 24, "protocol": 9}
+        for component in ("broker", "mcp"):
+            output = self.base / f"{component}-self-test.json"
+            probe = {"ok": True, "runtime_mode": "self-contained-exe", "protocol": 8,
+                     f"{component}_version": VERSION, f"{component}_build_id": manifest["build_id"]}
+            output.write_text(json.dumps(probe), encoding="utf-8")
+            with self.subTest(component=component), patch("verify_windows_release.subprocess.run"):
+                with self.assertRaisesRegex(RuntimeError, "protocol"):
+                    _probe_executable(self.base / "fixture.exe", component, self.base, manifest)
+                probe["protocol"] = manifest["protocol"]
+                output.write_text(json.dumps(probe), encoding="utf-8")
+                self.assertEqual(_probe_executable(self.base / "fixture.exe", component, self.base, manifest), probe)
+
+    def test_failed_active_pointer_write_keeps_original_and_removes_staging(self) -> None:
+        pointer = self.base / "active.json"
+        installer.atomic_json(pointer, {"current": "before"})
+        with patch("install_release.os.replace", side_effect=PermissionError("fixture")), self.assertRaises(PermissionError):
+            installer.atomic_json(pointer, {"current": "after"})
+        self.assertEqual(json.loads(pointer.read_text(encoding="utf-8")), {"current": "before"})
+        self.assertEqual(list(self.base.iterdir()), [pointer])
+
     def test_release_config_preserves_source_transport_budgets_and_environment(self) -> None:
         source = json.loads((ROOT / ".mcp.json").read_text(encoding="utf-8"))
         release = builder.release_mcp_config()

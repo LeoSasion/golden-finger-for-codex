@@ -137,6 +137,25 @@ def verify_package(package: Path) -> dict[str, object]:
     return manifest
 
 
+def _probe_executable(
+    executable: Path, component: str, directory: Path, manifest: dict[str, object],
+) -> dict[str, object]:
+    output = directory / f"{component}-self-test.json"
+    subprocess.run(
+        [str(executable), "--self-test-output", str(output)],
+        capture_output=True, timeout=15, check=True,
+    )
+    probe = json.loads(output.read_text(encoding="utf-8"))
+    if probe.get("ok") is not True or probe.get("runtime_mode") != "self-contained-exe":
+        raise RuntimeError(f"{component} failed its self-contained runtime check.")
+    for field in ("version", "build_id"):
+        if probe.get(f"{component}_{field}") != manifest[field]:
+            raise RuntimeError(f"{component} executable {field} differs from the release manifest.")
+    if "protocol" in manifest and probe.get("protocol") != manifest["protocol"]:
+        raise RuntimeError(f"{component} executable protocol differs from the release manifest.")
+    return probe
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("package", type=Path)
@@ -188,30 +207,8 @@ def main() -> int:
     if server_info["version"] != manifest["version"]:
         raise RuntimeError("MCP executable version does not match the release manifest.")
     with tempfile.TemporaryDirectory(prefix="golden-finger-verify-") as temp_root:
-        mcp_test_path = Path(temp_root) / "mcp-self-test.json"
-        subprocess.run(
-            [str(executable), "--self-test-output", str(mcp_test_path)],
-            capture_output=True, timeout=15, check=True,
-        )
-        mcp_probe = json.loads(mcp_test_path.read_text(encoding="utf-8"))
-        if mcp_probe.get("mcp_version") != manifest["version"] or mcp_probe.get("mcp_build_id") != manifest["build_id"]:
-            raise RuntimeError("MCP executable version/build ID differs from the release manifest.")
-        if mcp_probe.get("runtime_mode") != "self-contained-exe":
-            raise RuntimeError("MCP executable did not report self-contained runtime mode.")
-        self_test_path = Path(temp_root) / "broker-self-test.json"
-        subprocess.run(
-            [str(broker), "--self-test-output", str(self_test_path)],
-            capture_output=True,
-            timeout=15,
-            check=True,
-        )
-        broker_probe = json.loads(self_test_path.read_text(encoding="utf-8"))
-    if broker_probe.get("broker_version") != manifest["version"]:
-        raise RuntimeError("Broker executable version does not match the release manifest.")
-    if broker_probe.get("broker_build_id") != manifest["build_id"]:
-        raise RuntimeError("Broker executable build ID does not match the release manifest.")
-    if broker_probe.get("runtime_mode") != "self-contained-exe":
-        raise RuntimeError("Broker executable did not report self-contained runtime mode.")
+        mcp_probe = _probe_executable(executable, "mcp", Path(temp_root), manifest)
+        broker_probe = _probe_executable(broker, "broker", Path(temp_root), manifest)
     if broker_probe.get("job_object_active") is not True:
         raise RuntimeError("Broker executable could not create its Windows Job Object.")
     print(

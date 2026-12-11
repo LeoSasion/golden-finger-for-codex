@@ -24,10 +24,11 @@ def require(condition, description):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--package", type=Path, default=Path("dist/golden-finger-0.5.1"))
-    parser.add_argument("--output", type=Path, default=Path("build/exe-integration-051-result.json"))
-    options = parser.parse_args()
     workspace = Path(__file__).resolve().parents[1]
+    version = json.loads((workspace / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8"))["version"]
+    parser.add_argument("--package", type=Path, default=workspace / "dist" / f"golden-finger-{version}")
+    parser.add_argument("--output", type=Path, default=workspace / "build" / "exe-integration-result.json")
+    options = parser.parse_args()
     build_root = (workspace / "build").resolve()
     package = options.package.resolve()
     output = options.output.resolve()
@@ -66,6 +67,7 @@ def main():
     pending_frames = {}
     progress_frames = []
     exit_code = 1
+    output.parent.mkdir(parents=True, exist_ok=True)
     temporary = tempfile.TemporaryDirectory(prefix="exe-integration-", dir=build_root)
     temporary_path = Path(temporary.name).resolve()
     require(temporary_path.is_relative_to(build_root), "Temporary cleanup target escaped build directory")
@@ -282,7 +284,8 @@ def main():
         report["checks"].append("explicit_recovery_and_cancellation")
 
         preflight_args = {"executable": sys.executable, "arguments": ["-c", "raise RuntimeError('MUST-NOT-EXECUTE')"],
-                          "working_directory": str(temporary_path), "environment": {"GF_PREFLIGHT_SECRET": "DO-NOT-ECHO"}, "output_encoding": "utf-8"}
+                          "working_directory": str(temporary_path), "timeout_seconds": 1,
+                          "environment": {"GF_PREFLIGHT_SECRET": "DO-NOT-ECHO"}, "output_encoding": "utf-8"}
         send({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "preflight_command", "arguments": preflight_args}})
         checked = structured(receive(10))
         require(checked.get("ok") is True and checked.get("executed") is False, "EXE preflight failed")

@@ -123,7 +123,8 @@ python -m venv .venv
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\build_windows_release.py
-.\.venv\Scripts\python.exe scripts\verify_windows_release.py dist\golden-finger-0.5.1
+$version = (Get-Content -Raw .codex-plugin/plugin.json | ConvertFrom-Json).version
+.\.venv\Scripts\python.exe scripts\verify_windows_release.py "dist/golden-finger-$version"
 ```
 
 Git 保存源码、测试、Skill、构建脚本和开发文档；`build/`、`dist/`、虚拟环境、UI 偏好和本机诊断截图不入库，发行包可在新电脑重新生成。不要迁移旧电脑的端点密钥、请求令牌或正在等待的请求。
@@ -136,7 +137,12 @@ Codex 插件安装/启用及桌面快捷方式需要在新电脑单独配置，�
 
     python -m pip install -r requirements-build.txt
     python scripts\build_windows_release.py
-    python scripts\verify_windows_release.py dist\golden-finger-0.5.1
+    $version = (Get-Content -Raw .codex-plugin/plugin.json | ConvertFrom-Json).version
+    python scripts\verify_windows_release.py "dist/golden-finger-$version"
+    python tests\verify_mcp_release.py
+    python tests\verify_gui_startup.py --restart
+
+两个测试脚本默认读取当前插件版本，也可以用 `--package` 指定完整目录。`--restart` 只重开临时安装的测试窗口，当前 Codex Desktop 不受影响。
 
 发行包还包含 `GoldenFingerSetup.exe` 本地安装管理工具。验证器逐文件复算清单、检查头图相对引用完整性，检查共享 onedir runtime 目录，实际启动 MCP EXE 完成 `initialize`，并让窗口 EXE 用 `--self-test-output` 在不打开 GUI 的情况下验证版本、build ID、自包含模式和 Windows Job Object。运行、复制或安装时必须保留完整发行包，不能只取两个 EXE。GitHub Actions 的 Windows runner 会从干净检出重复单元测试、静态校验、构建和验证；本地成功不替代真实干净 Windows 机器的首次启动与交互验收。
 
