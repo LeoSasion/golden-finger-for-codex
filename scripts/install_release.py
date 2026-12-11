@@ -182,6 +182,16 @@ def stage_package(package: Path, destination: Path, *, backup_root: Path | None 
             shutil.rmtree(staging)
 
 
+def _supports_recovery(manifest: dict[str, object]) -> bool:
+    # verify_package has checked the version, including any optional suffix.
+    match = re.match(r"^(\d+)\.(\d+)\.(\d+)", str(manifest["version"]))
+    return match is not None and tuple(map(int, match.groups())) >= (0, 3, 1)
+
+
+def _version_identity(manifest: dict[str, object], manifest_hash: str) -> str:
+    return f"{manifest['version']}-{manifest['build_id']}-{manifest_hash[:12]}"
+
+
 def ensure_recovery(root: Path, package: Path) -> None:
     target = recovery_package(root)
     record = root / "tools" / "recovery.json"
@@ -195,7 +205,7 @@ def ensure_recovery(root: Path, package: Path) -> None:
             raise ValueError("Unrecorded recovery package differs; use explicit recovery-tool repair.")
     else:
         source_manifest = verify_package(package)
-        if tuple(map(int, re.match(r"^(\d+)\.(\d+)\.(\d+)", str(source_manifest["version"])).groups())) < (0, 3, 1):
+        if not _supports_recovery(source_manifest):
             if not getattr(sys, "frozen", False):
                 raise ValueError("First bootstrap requires a 0.3.1+ recovery package; install that release before selecting an older version.")
             package = Path(sys.executable).resolve().parents[1]
@@ -238,16 +248,7 @@ def reject_link_ancestors(path: Path) -> None:
 
 
 def atomic_json(path: Path, value: dict[str, object]) -> None:
-    reject_link_ancestors(path)
-    temporary = path.with_name(path.name + ".tmp-" + uuid.uuid4().hex)
-    try:
-        with temporary.open("x", encoding="utf-8", newline="\n") as stream:
-            stream.write(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    atomic_text(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
 
 
 def check_root(root: Path, *, create: bool = False) -> Path:
@@ -375,7 +376,7 @@ def install(source: Path, root: Path, *, expected_sha256: str | None = None) -> 
         if root.absolute().is_relative_to(package.absolute()):
             raise ValueError("Install root must not be inside the source package.")
         manifest_hash = sha256_file(package / "build-manifest.json")
-        identity = f"{manifest['version']}-{manifest['build_id']}-{manifest_hash[:12]}"
+        identity = _version_identity(manifest, manifest_hash)
         root = check_root(root, create=True)
         with installation_lock(root):
             ensure_not_running(root)
@@ -443,7 +444,7 @@ def repair(source: Path, root: Path, *, expected_sha256: str | None = None, reco
         root = check_root(root)
         if root.is_relative_to(package.absolute()):
             raise ValueError("Install root must not be inside the repair source package.")
-        identity = f"{manifest['version']}-{manifest['build_id']}-{sha256_file(package / 'build-manifest.json')[:12]}"
+        identity = _version_identity(manifest, sha256_file(package / "build-manifest.json"))
         with installation_lock(root):
             ensure_not_running(root)
             destination = recovery_package(root) if recovery_tools else safe_version_path(root, identity)
@@ -451,7 +452,7 @@ def repair(source: Path, root: Path, *, expected_sha256: str | None = None, reco
                 raise ValueError("Repair must use an independent trusted package copy.")
             if recovery_tools and getattr(sys, "frozen", False) and Path(sys.executable).resolve().is_relative_to(destination.resolve()):
                 raise ValueError("Repair recovery tools using Setup from an external trusted release, not the running recovery copy.")
-            if recovery_tools and tuple(map(int, re.match(r"^(\d+)\.(\d+)\.(\d+)", str(manifest["version"])).groups())) < (0, 3, 1):
+            if recovery_tools and not _supports_recovery(manifest):
                 raise ValueError("Independent recovery tools require a 0.3.1 or newer package.")
             if not recovery_tools and not destination.exists():
                 try:

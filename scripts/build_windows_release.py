@@ -90,88 +90,29 @@ def write_shared_onedir_spec(stage: Path) -> Path:
     search_path = scripts.as_posix()
     spec = f'''# -*- mode: python ; coding: utf-8 -*-
 
-broker_analysis = Analysis(
-    [{broker_script!r}],
-    pathex=[{search_path!r}],
-    binaries=[],
-    datas=[],
+def component(script, name, *, console, hiddenimports=(), excludes=()):
+    analysis = Analysis(
+        [script], pathex=[{search_path!r}], binaries=[], datas=[],
+        hiddenimports=list(hiddenimports), hookspath=[], hooksconfig={{}}, runtime_hooks=[],
+        excludes=list(excludes), noarchive=False, optimize=0,
+    )
+    exe = EXE(
+        PYZ(analysis.pure), analysis.scripts, [], exclude_binaries=True,
+        name=name, debug=False, bootloader_ignore_signals=False, strip=False, upx=True,
+        console=console, disable_windowed_traceback=False, argv_emulation=False,
+        target_arch=None, codesign_identity=None, entitlements_file=None,
+        contents_directory="golden-finger.runtime",
+    )
+    return exe, analysis
+
+# Only the GUI uses Pillow and the Windows tray backend.
+broker_exe, broker_analysis = component(
+    {broker_script!r}, "GoldenFinger", console=False,
     hiddenimports=["pystray._win32"],
-    hookspath=[],
-    hooksconfig={{}},
-    runtime_hooks=[],
-    # Golden Finger renders in-memory RGBA circles only. Keep Pillow's core
-    # renderer while omitting two large, unused file-format codecs.
-    excludes=[
-        "PIL.AvifImagePlugin",
-        "PIL.WebPImagePlugin",
-    ],
-    noarchive=False,
-    optimize=0,
+    excludes=["PIL.AvifImagePlugin", "PIL.WebPImagePlugin"],
 )
-mcp_analysis = Analysis(
-    [{mcp_script!r}],
-    pathex=[{search_path!r}],
-    binaries=[],
-    datas=[],
-    hiddenimports=[],
-    hookspath=[],
-    hooksconfig={{}},
-    runtime_hooks=[],
-    excludes=[],
-    noarchive=False,
-    optimize=0,
-)
-setup_analysis = Analysis(
-    [{setup_script!r}], pathex=[{search_path!r}], binaries=[], datas=[],
-    hiddenimports=[], hookspath=[], hooksconfig={{}}, runtime_hooks=[],
-    excludes=[], noarchive=False, optimize=0,
-)
-
-broker_pyz = PYZ(broker_analysis.pure)
-mcp_pyz = PYZ(mcp_analysis.pure)
-setup_pyz = PYZ(setup_analysis.pure)
-
-broker_exe = EXE(
-    broker_pyz,
-    broker_analysis.scripts,
-    [],
-    exclude_binaries=True,
-    name="GoldenFinger",
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=True,
-    console=False,
-    disable_windowed_traceback=False,
-    argv_emulation=False,
-    target_arch=None,
-    codesign_identity=None,
-    entitlements_file=None,
-    contents_directory="golden-finger.runtime",
-)
-mcp_exe = EXE(
-    mcp_pyz,
-    mcp_analysis.scripts,
-    [],
-    exclude_binaries=True,
-    name="golden-finger-mcp",
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=True,
-    console=True,
-    disable_windowed_traceback=False,
-    argv_emulation=False,
-    target_arch=None,
-    codesign_identity=None,
-    entitlements_file=None,
-    contents_directory="golden-finger.runtime",
-)
-setup_exe = EXE(
-    setup_pyz, setup_analysis.scripts, [], exclude_binaries=True,
-    name="GoldenFingerSetup", debug=False, strip=False, upx=True,
-    console=True, contents_directory="golden-finger.runtime",
-)
+mcp_exe, mcp_analysis = component({mcp_script!r}, "golden-finger-mcp", console=True)
+setup_exe, setup_analysis = component({setup_script!r}, "GoldenFingerSetup", console=True)
 
 bundle = COLLECT(
     broker_exe,
@@ -217,6 +158,7 @@ def run_pyinstaller(stage: Path) -> tuple[Path, Path]:
     if (
         not bundled_broker.is_file()
         or not bundled_mcp.is_file()
+        or not (bundle / "GoldenFingerSetup.exe").is_file()
         or not bundled_runtime.is_dir()
     ):
         raise RuntimeError(f"PyInstaller did not produce a complete onedir bundle at {bundle}.")

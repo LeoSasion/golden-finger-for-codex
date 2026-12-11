@@ -4,6 +4,7 @@ No configuration mutation, approval, credential collection or process launch.
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import tomllib
 from typing import Any
@@ -15,7 +16,7 @@ def read_plugin_configuration(config_path: Path) -> tuple[bool | None, list[str]
             config = tomllib.load(handle)
     except FileNotFoundError:
         return None, [], None
-    except (OSError, tomllib.TOMLDecodeError):
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         return None, [], "配置无法读取或格式无效；请在 Codex 设置中核对插件状态。"
     plugins = config.get("plugins", {})
     if not isinstance(plugins, dict):
@@ -28,6 +29,74 @@ def read_plugin_configuration(config_path: Path) -> tuple[bool | None, list[str]
         isinstance(value, bool) and value == values[0] for value in values
     ) else None
     return enabled, sorted(entries), None
+
+
+def _cached_build_id(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(129)
+        build_id = raw.decode("ascii").strip()
+    except (OSError, UnicodeError):
+        return "(unreadable)"
+    if (len(raw) > 128 or len(build_id) != 28 or not build_id.startswith(("src-", "rel-"))
+            or any(char not in "0123456789abcdef" for char in build_id[4:])):
+        return "(invalid)"
+    return build_id
+
+
+def read_plugin_cache(codex_home: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    cache_root = codex_home / "plugins" / "cache"
+    cached: list[dict[str, Any]] = []
+    cache_errors: list[str] = []
+    try:
+        plugin_roots = sorted(cache_root.glob("*/golden-finger")) if cache_root.is_dir() else []
+    except OSError:
+        plugin_roots = []
+        cache_errors.append("插件缓存目录无法读取；缓存检测结果可能不完整。")
+    for plugin_root in plugin_roots:
+        marketplace = plugin_root.parent.name
+        try:
+            version_paths = sorted(plugin_root.iterdir())
+        except OSError:
+            cache_errors.append(f"{marketplace} 的金手指缓存目录无法读取。")
+            continue
+        for version_path in version_paths:
+            try:
+                if not version_path.is_dir():
+                    continue
+                cached.append(
+                    {
+                        "marketplace": marketplace,
+                        "version": version_path.name,
+                        "build_id": _cached_build_id(version_path / "BUILD-ID.txt"),
+                        "path": str(version_path),
+                    }
+                )
+            except OSError:
+                cache_errors.append(f"{marketplace} 的一个缓存版本无法检查。")
+    return cached, cache_errors
+
+
+def find_shortcuts() -> list[str]:
+    shortcut_roots = [Path.home() / "Desktop"]
+    roaming = os.environ.get("APPDATA")
+    if roaming:
+        shortcut_roots.append(
+            Path(roaming) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+        )
+    shortcuts: list[str] = []
+    for root in shortcut_roots:
+        if not str(root) or not root.is_dir():
+            continue
+        for candidate in root.glob("*Codex*金手指*.lnk"):
+            shortcuts.append(str(candidate.resolve()))
+        for candidate in root.glob("*Golden*Finger*.lnk"):
+            resolved = str(candidate.resolve())
+            if resolved not in shortcuts:
+                shortcuts.append(resolved)
+    return shortcuts
 
 
 def connection_steps(snapshot: dict[str, Any]) -> list[tuple[str, str, str]]:

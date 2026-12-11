@@ -26,7 +26,6 @@ import socketserver
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import tomllib
@@ -40,8 +39,10 @@ from tkinter import font as tkfont, messagebox, ttk, filedialog
 # Release inventories are exact; source entrypoints must not add bytecode files.
 sys.dont_write_bytecode = True
 
-from relay_diagnostics import read_plugin_configuration, format_diagnostics
-from relay_preferences import load_preferences, save_preferences
+from relay_diagnostics import (
+    find_shortcuts, format_diagnostics, read_plugin_cache, read_plugin_configuration,
+)
+from relay_preferences import load_preferences, save_preferences, write_preference_text
 from relay_tray import TrayBridge
 
 try:
@@ -63,6 +64,8 @@ from relay_decisions import decision_result, decision_summary, decision_detail
 from relay_experience import CHAT_TEST_PROMPT, PracticeSession, delivery_copy, question_presentation, repair_prompt
 from relay_experience_ui import ExperienceUI
 from relay_protocol import (
+    ACTIVE_STATES,
+    MAX_POLL_WAIT_SECONDS,
     preflight_command,
     DEFAULT_PENDING_POLL_CYCLES,
     DEFAULT_POLL_WAIT_SECONDS,
@@ -79,6 +82,7 @@ from relay_protocol import (
     canonical_hash,
     claim_fingerprint,
     endpoint_directory,
+    endpoint_path,
     fingerprint_executable,
     fit_wire_response,
     verify_script_dependencies,
@@ -122,7 +126,6 @@ RESPONSIVE_LAYOUT_DEBOUNCE_MS = 80
 UI_SETTINGS_FILENAME = "ui-settings.json"
 DEFAULT_AUTO_APPROVE_WAIT_SECONDS = 5
 MAX_AUTO_APPROVE_WAIT_SECONDS = 3_600
-ACTIVE_STATES = {"pending", "running"}
 
 
 @dataclass(frozen=True)
@@ -576,7 +579,7 @@ def read_codex_theme_preference(config_path: Path | None = None) -> str:
     try:
         with path.open("rb") as handle:
             config = tomllib.load(handle)
-    except (OSError, tomllib.TOMLDecodeError):
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         return "system"
     desktop = config.get("desktop")
     candidates: list[object] = []
@@ -692,41 +695,16 @@ def load_ui_settings(path: Path | None = None) -> dict[str, Any]:
 
 
 def save_ui_settings(settings: dict[str, Any], path: Path | None = None) -> None:
-    destination = path or ui_settings_path()
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary_name = tempfile.mkstemp(
-        prefix="ui-settings-",
-        suffix=".tmp",
-        dir=destination.parent,
-        text=True,
+    values = {
+        "sound_enabled": bool(settings.get("sound_enabled", True)),
+        "auto_approve_wait_seconds": parse_auto_approve_wait_seconds(
+            settings.get("auto_approve_wait_seconds", DEFAULT_AUTO_APPROVE_WAIT_SECONDS)
+        ),
+    }
+    write_preference_text(
+        path or ui_settings_path(),
+        json.dumps(values, ensure_ascii=True, separators=(",", ":"), sort_keys=True) + "\n",
     )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            json.dump(
-                {
-                    "sound_enabled": bool(settings.get("sound_enabled", True)),
-                    "auto_approve_wait_seconds": parse_auto_approve_wait_seconds(
-                        settings.get("auto_approve_wait_seconds", DEFAULT_AUTO_APPROVE_WAIT_SECONDS)
-                    ),
-                },
-                handle,
-                ensure_ascii=True,
-                separators=(",", ":"),
-                sort_keys=True,
-            )
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        try:
-            os.chmod(temporary_name, 0o600)
-        except OSError:
-            pass
-        os.replace(temporary_name, destination)
-    finally:
-        try:
-            os.unlink(temporary_name)
-        except FileNotFoundError:
-            pass
 
 
 def acrylic_gradient_color(color: str, opacity: float) -> int:
@@ -1410,6 +1388,13 @@ class CircularButton(tk.Button):
             self._native_subclass_callback = None
             self._native_subclass_installed = False
 
+    @staticmethod
+    def _queue_native_drain(owner: tk.Misc, delay_ms: int) -> None:
+        # An invocation can enable the next button and schedule a drain itself.
+        if getattr(owner, "_golden_finger_native_drain_job", None) is None:
+            job = owner.after(delay_ms, CircularButton._drain_native_invoke_group, owner)
+            setattr(owner, "_golden_finger_native_drain_job", job)
+
     def _schedule_native_invoke_drain(self) -> None:
         if self._destroyed or not self._native_subclass_installed:
             return
@@ -1421,14 +1406,7 @@ class CircularButton(tk.Button):
                 setattr(owner, "_golden_finger_native_buttons", members)
             members.add(self)
             self._native_drain_owner = owner
-            if getattr(owner, "_golden_finger_native_drain_job", None) is None:
-                job = owner.after(
-                    BUTTON_NATIVE_ACTIVE_DRAIN_MS,
-                    lambda current_owner=owner: CircularButton._drain_native_invoke_group(
-                        current_owner
-                    ),
-                )
-                setattr(owner, "_golden_finger_native_drain_job", job)
+            self._queue_native_drain(owner, BUTTON_NATIVE_ACTIVE_DRAIN_MS)
         except tk.TclError:
             self._native_drain_owner = None
 
@@ -1442,13 +1420,8 @@ class CircularButton(tk.Button):
             job = getattr(owner, "_golden_finger_native_drain_job", None)
             if job is not None:
                 owner.after_cancel(job)
-            job = owner.after(
-                BUTTON_NATIVE_ACTIVE_DRAIN_MS,
-                lambda current_owner=owner: CircularButton._drain_native_invoke_group(
-                    current_owner
-                ),
-            )
-            setattr(owner, "_golden_finger_native_drain_job", job)
+                setattr(owner, "_golden_finger_native_drain_job", None)
+            self._queue_native_drain(owner, BUTTON_NATIVE_ACTIVE_DRAIN_MS)
         except tk.TclError:
             pass
 
@@ -1468,13 +1441,7 @@ class CircularButton(tk.Button):
                     if any(button._enabled for button in members)
                     else BUTTON_NATIVE_IDLE_DRAIN_MS
                 )
-                job = owner.after(
-                    delay_ms,
-                    lambda current_owner=owner: CircularButton._drain_native_invoke_group(
-                        current_owner
-                    ),
-                )
-                setattr(owner, "_golden_finger_native_drain_job", job)
+                CircularButton._queue_native_drain(owner, delay_ms)
         except tk.TclError:
             try:
                 setattr(owner, "_golden_finger_native_drain_job", None)
@@ -1950,21 +1917,31 @@ class RequestStore:
                 self._execution_slots.pop(request_id, None)
                 self._schedule_execution_locked()
 
-    def _trim_history_locked(self) -> None:
-        """Cap retained payloads as well as visible history; never evict live work."""
-        while len(self._records) >= MAX_RETAINED_REQUESTS:
-            removable = next(
-                (key for key, record in self._records.items() if record.state in TERMINAL_STATES),
-                None,
-            )
-            if removable is None:
-                raise RelayError("queue_full", "The retained request capacity has been reached.")
-            record = self._records.pop(removable)
+    def _discard_history_locked(self, request_ids: list[str]) -> None:
+        """Remove terminal records and both lookup indexes in one locked batch."""
+        for request_id in request_ids:
+            record = self._records.pop(request_id)
             key = (record.client_instance_id, str(record.frozen["idempotency_key"]))
-            if self._idempotency.get(key) == removable:
+            if self._idempotency.get(key) == request_id:
                 del self._idempotency[key]
-            self._recovery_claims = {key: value for key, value in self._recovery_claims.items() if value[1] != removable}
-            self._mark_gui_changed_locked()
+        self._recovery_claims = {
+            key: value for key, value in self._recovery_claims.items() if value[1] in self._records
+        }
+        self._mark_gui_changed_locked()
+
+    def _trim_history_locked(self) -> None:
+        """Make room for a submission, oldest terminal request first."""
+        needed = len(self._records) + 1 - MAX_RETAINED_REQUESTS
+        if needed <= 0:
+            return
+        removable = []
+        for request_id, record in self._records.items():
+            if record.state in TERMINAL_STATES:
+                removable.append(request_id)
+                if len(removable) == needed:
+                    self._discard_history_locked(removable)
+                    return
+        raise RelayError("queue_full", "The retained request capacity has been reached.")
 
     def audit_snapshot(self) -> list[dict[str, Any]]:
         """Return an explicit-export summary without command text, output or tokens."""
@@ -2090,63 +2067,34 @@ class RequestStore:
         frozen["request_hash"] = canonical_hash(frozen)
         return frozen
 
-    @staticmethod
-    def _expire_pending_locked(record: RequestRecord, *, message: str) -> None:
-        now = time.monotonic()
-        record.state = "expired"
-        record.updated_at = iso_timestamp()
-        record.terminal_monotonic = now
-        record.result = {
-            "decision": "expired",
-            "message": message,
-        }
-
     def _expire_locked(self) -> None:
         now = time.monotonic()
         if now < self._next_expiry_check_monotonic:
             return
         changed = False
         next_check = float("inf")
-        for record in self._records.values():
+        removable = []
+        for request_id, record in self._records.items():
             if record.state == "pending" and now >= record.expires_monotonic:
-                self._expire_pending_locked(
-                    record,
-                    message="The request expired before a human decision.",
-                )
+                record.state = "expired"
+                record.updated_at = iso_timestamp()
+                record.terminal_monotonic = now
+                record.result = {
+                    "decision": "expired",
+                    "message": "The request expired before a human decision.",
+                }
                 changed = True
             if record.state == "pending":
                 next_check = min(next_check, record.expires_monotonic)
             elif record.terminal_monotonic is not None:
-                next_check = min(
-                    next_check,
-                    record.terminal_monotonic + TERMINAL_RETENTION_SECONDS,
-                )
-        removable = [
-            request_id
-            for request_id, record in self._records.items()
-            if record.terminal_monotonic is not None
-            and now - record.terminal_monotonic >= TERMINAL_RETENTION_SECONDS
-        ]
-        for request_id in removable:
-            record = self._records.pop(request_id)
-            key = (
-                record.client_instance_id,
-                str(record.frozen["idempotency_key"]),
-            )
-            if self._idempotency.get(key) == request_id:
-                del self._idempotency[key]
+                deadline = record.terminal_monotonic + TERMINAL_RETENTION_SECONDS
+                if now >= deadline:
+                    removable.append(request_id)
+                else:
+                    next_check = min(next_check, deadline)
         if removable:
-            self._recovery_claims = {key: value for key, value in self._recovery_claims.items() if value[1] in self._records}
-            next_check = float("inf")
-            for record in self._records.values():
-                if record.state == "pending":
-                    next_check = min(next_check, record.expires_monotonic)
-                elif record.terminal_monotonic is not None:
-                    next_check = min(
-                        next_check,
-                        record.terminal_monotonic + TERMINAL_RETENTION_SECONDS,
-                    )
-        if changed or removable:
+            self._discard_history_locked(removable)
+        elif changed:
             self._mark_gui_changed_locked(expiry_changed=False)
         self._next_expiry_check_monotonic = next_check
 
@@ -2175,12 +2123,11 @@ class RequestStore:
         )[:12]
         frozen["request_hash"] = canonical_hash(frozen)
         with self._condition:
-            self._recovery_claims = {
-                key: value for key, value in self._recovery_claims.items() if value[1] in self._records
-            }
+            # A known retry must recover or fail, even if it expires during lookup.
             if recovery_key in self._recovery_claims:
                 recovered = self._recover_locked(recovery_key, payload_hash)
                 return recovered["request"], True, recovered["claim_token"]
+            self._expire_locked()
             if recovery_key is not None and len(self._recovery_claims) >= MAX_RETAINED_REQUESTS * 2:
                 raise RelayError("recovery_capacity", "The retained recovery capability capacity is full.")
             if self._shutting_down:
@@ -2190,7 +2137,6 @@ class RequestStore:
                     "broker_restarting_codex",
                     "Codex restart preparation is in progress; new requests are temporarily paused.",
                 )
-            self._expire_locked()
             idempotency_key = str(frozen["idempotency_key"])
             idempotency_scope = (normalized_client_instance_id, idempotency_key)
             existing_id = self._idempotency.get(idempotency_scope)
@@ -2313,13 +2259,12 @@ class RequestStore:
             raise RelayError("invalid_wait", "wait_seconds must be a number.")
         with self._condition:
             record = self._get_claimed_locked(request_id, claim_token)
-            requested_wait = float(wait_seconds)
-            if not math.isfinite(requested_wait) or not 0 <= requested_wait <= 900:
-                raise RelayError("invalid_wait", "wait_seconds must be between 0 and 900.")
-            bounded_wait = requested_wait
+            if not 0 <= wait_seconds <= MAX_POLL_WAIT_SECONDS:
+                raise RelayError("invalid_wait", f"wait_seconds must be between 0 and {MAX_POLL_WAIT_SECONDS}.")
+            bounded_wait = float(wait_seconds)
             if record.state == "pending" and bounded_wait > 0:
                 record.pending_polls_used += 1
-                self._mark_gui_changed_locked()
+                self._mark_gui_changed_locked(expiry_changed=False)
             deadline = time.monotonic() + bounded_wait
             while record.state in ACTIVE_STATES and not self._shutting_down:
                 remaining = deadline - time.monotonic()
@@ -3220,72 +3165,11 @@ def collect_install_diagnostics(
     if codex_home is None:
         configured_home = os.environ.get("CODEX_HOME")
         codex_home = Path(configured_home) if configured_home else Path.home() / ".codex"
-    resolved_codex_home = codex_home
-    resolved_codex_home = resolved_codex_home.expanduser().resolve()
+    resolved_codex_home = codex_home.expanduser().resolve()
     config_path = resolved_codex_home / "config.toml"
     configured, config_entries, config_error = read_plugin_configuration(config_path)
-
-    cache_root = resolved_codex_home / "plugins" / "cache"
-    cached: list[dict[str, Any]] = []
-    cache_errors: list[str] = []
-    try:
-        plugin_roots = sorted(cache_root.glob("*/golden-finger")) if cache_root.is_dir() else []
-    except OSError:
-        plugin_roots = []
-        cache_errors.append("插件缓存目录无法读取；缓存检测结果可能不完整。")
-    for plugin_root in plugin_roots:
-        marketplace = plugin_root.parent.name
-        try:
-            version_paths = sorted(plugin_root.iterdir())
-        except OSError:
-            cache_errors.append(f"{marketplace} 的金手指缓存目录无法读取。")
-            continue
-        for version_path in version_paths:
-            try:
-                if not version_path.is_dir():
-                    continue
-                build_path = version_path / "BUILD-ID.txt"
-                build_id: str | None = None
-                if build_path.is_file():
-                    try:
-                        with build_path.open("rb") as handle:
-                            raw_id = handle.read(129)
-                        build_id = raw_id.decode("ascii").strip()
-                        if len(raw_id) > 128 or not (
-                            build_id.startswith(("src-", "rel-"))
-                            and len(build_id) == 28
-                            and all(char in "0123456789abcdef" for char in build_id[4:])
-                        ):
-                            build_id = "(invalid)"
-                    except (OSError, UnicodeError):
-                        build_id = "(unreadable)"
-                cached.append(
-                    {
-                        "marketplace": marketplace,
-                        "version": version_path.name,
-                        "build_id": build_id,
-                        "path": str(version_path),
-                    }
-                )
-            except OSError:
-                cache_errors.append(f"{marketplace} 的一个缓存版本无法检查。")
-
-    shortcut_roots = [Path.home() / "Desktop"]
-    roaming = os.environ.get("APPDATA")
-    if roaming:
-        shortcut_roots.append(
-            Path(roaming) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
-        )
-    shortcuts: list[str] = []
-    for root in shortcut_roots:
-        if not str(root) or not root.is_dir():
-            continue
-        for candidate in root.glob("*Codex*金手指*.lnk"):
-            shortcuts.append(str(candidate.resolve()))
-        for candidate in root.glob("*Golden*Finger*.lnk"):
-            resolved = str(candidate.resolve())
-            if resolved not in shortcuts:
-                shortcuts.append(resolved)
+    cached, cache_errors = read_plugin_cache(resolved_codex_home)
+    endpoint = endpoint_path()
 
     runtime_mode = "self-contained-exe" if getattr(sys, "frozen", False) else "python-source"
     executable_path = Path(sys.executable).resolve()
@@ -3318,8 +3202,8 @@ def collect_install_diagnostics(
         "broker_elevated": is_elevated(),
         "job_object_available": job_available,
         "job_object_error": job_error,
-        "endpoint_path": str((endpoint_directory() / "endpoint.json").resolve()),
-        "endpoint_present": (endpoint_directory() / "endpoint.json").is_file(),
+        "endpoint_path": str(endpoint.resolve()),
+        "endpoint_present": endpoint.is_file(),
         "companion_mcp_executable": (
             str(companion_path) if runtime_mode == "self-contained-exe" else None
         ),
@@ -3335,7 +3219,7 @@ def collect_install_diagnostics(
         "cache_scan_errors": cache_errors,
         "exact_version_cached": exact_version_cached,
         "exact_build_cached": exact_build_cached,
-        "shortcuts": shortcuts,
+        "shortcuts": find_shortcuts(),
         "last_connector": last_connector,
         "component_match": (
             last_connector is not None
@@ -5934,6 +5818,9 @@ class RelayWindow(ExperienceUI):
         except OSError:
             self._show_modal_message(messagebox.showerror, "导出失败", "无法写入所选文件。", parent=self.root)
 
+    def _diagnostic_snapshot(self) -> dict[str, Any]:
+        return collect_install_diagnostics(self.server)
+
     def show_diagnostics(self) -> None:
         existing = self._diagnostic_window
         if existing is not None:
@@ -5945,9 +5832,7 @@ class RelayWindow(ExperienceUI):
                     return
             except tk.TclError:
                 pass
-        rendered = format_install_diagnostics(
-            collect_install_diagnostics(self.server)
-        )
+        rendered = format_install_diagnostics(self._diagnostic_snapshot())
         window = tk.Toplevel(self.root)
         self._diagnostic_window = window
         window.title("Codex金手指 · 接入检查")
@@ -5995,7 +5880,7 @@ class RelayWindow(ExperienceUI):
 
         def refresh_snapshot() -> None:
             nonlocal rendered
-            rendered = format_install_diagnostics(collect_install_diagnostics(self.server))
+            rendered = format_install_diagnostics(self._diagnostic_snapshot())
             text_widget.configure(state=tk.NORMAL)
             text_widget.delete("1.0", tk.END)
             text_widget.insert("1.0", rendered)

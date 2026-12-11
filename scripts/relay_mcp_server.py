@@ -28,13 +28,15 @@ from uuid import uuid4
 from codex_lifecycle import extract_codex_thread_id, normalize_codex_thread_id
 from relay_recovery import recovery_journal
 from relay_protocol import (
+    ACTIVE_STATES,
     CLAIM_TOKEN_PREFIX,
+    COMMAND_FIELDS,
     DEFAULT_APPROVAL_EXPIRY_SECONDS,
     DEFAULT_COMMAND_TIMEOUT_SECONDS,
-    DEFAULT_POLL_WAIT_SECONDS,
     MAX_APPROVAL_EXPIRY_SECONDS,
     MAX_COMMAND_TIMEOUT_SECONDS,
     MAX_POLL_WAIT_SECONDS,
+    MAX_RESPONSE_FILES,
     MAX_WIRE_BYTES,
     PACKAGE_VERSION,
     PROTOCOL_VERSION,
@@ -62,6 +64,11 @@ MAX_CONCURRENT_RPC_REQUESTS = 16
 MAX_CONCURRENT_CONTROL_REQUESTS = 2
 CANCELLATION_ACK_TIMEOUT_SECONDS = 5.0
 PROGRESS_INTERVAL_SECONDS = 2.0
+REQUEST_KINDS = {
+    "request_consent": "consent",
+    "request_decision": "decision",
+    "request_command_execution": "command",
+}
 CONTROL_TOOLS = frozenset({"cancel_authorization", "terminate_command", "relay_health", "recover_authorization", "read_command_output"})
 _RPC_REQUEST_CLAIMS: OrderedDict[str, tuple[str, str]] = OrderedDict()
 _RECEIPT_JOURNALS: OrderedDict[tuple[str, str], Any] = OrderedDict()
@@ -155,31 +162,24 @@ def _scope_recovery(reason_code: str) -> dict[str, Any]:
     }
 
 
-def _scope_recovery_for_snapshot(snapshot: dict[str, Any]) -> dict[str, Any] | None:
+def _window_closed(snapshot: dict[str, Any]) -> bool:
     result = snapshot.get("result")
-    if (
+    return (
         snapshot.get("state") == "cancelled"
         and isinstance(result, dict)
         and result.get("reason_code") == "relay_window_closed"
-    ):
-        return _scope_recovery("relay_window_closed")
-    return None
+    )
+
+
+_RECOVERY_REASONS = {
+    "broker_unavailable": "relay_window_unavailable",
+    "broker_stopping": "relay_window_closing",
+}
 
 
 def _error_payload(exc: RelayError) -> dict[str, Any]:
-    details = dict(exc.details)
-    payload: dict[str, Any] = {
-        "ok": False,
-        "error": {
-            "code": exc.code,
-            "message": exc.message,
-            **({"details": details} if details else {}),
-        },
-    }
-    recovery_reason = {
-        "broker_unavailable": "relay_window_unavailable",
-        "broker_stopping": "relay_window_closing",
-    }.get(exc.code)
+    payload = exc.as_dict()
+    recovery_reason = _RECOVERY_REASONS.get(exc.code)
     if recovery_reason is not None:
         payload["scope_recovery"] = _scope_recovery(recovery_reason)
     return payload
@@ -272,6 +272,63 @@ COMMON_REQUIRED = [
     "source_project",
     "source_task",
 ]
+
+
+COMMAND_REQUIRED = ["executable", "arguments", "working_directory"]
+COMMAND_PROPERTIES = {
+    "executable": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 1024,
+        "description": "Absolute executable path or a PATH-resolvable program name.",
+    },
+    "arguments": {
+        "type": "array",
+        "maxItems": 128,
+        "items": {
+            "type": "string",
+            "maxLength": 8192,
+        },
+        "description": "Exact argument vector. Do not provide a shell-composed argv.",
+    },
+    "working_directory": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4096,
+        "description": "Existing absolute working directory.",
+    },
+    "timeout_seconds": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": MAX_COMMAND_TIMEOUT_SECONDS,
+        "default": DEFAULT_COMMAND_TIMEOUT_SECONDS,
+        "description": (
+            "Optional shorter process timeout after approval. The fixed "
+            "9,000-second relay policy is the authoritative cap."
+        ),
+    },
+    "environment": {"type": "object", "maxProperties": 64, "additionalProperties": {"type": "string"}},
+    "output_encoding": {"type": "string", "default": "auto", "description": "Output encoding hint: auto, utf-8, utf-16, cp936, or another supported codec."},
+    "response_files": {"type": "array", "maxItems": MAX_RESPONSE_FILES, "items": {"type": "string"}, "description": "Explicit @path response-file arguments to freeze and verify."},
+}
+
+CLAIM_PROPERTIES = {
+    "request_id": {
+        "type": "string",
+        "pattern": f"^{REQUEST_ID_PREFIX}[A-Za-z0-9]+$",
+        "description": "Weak request locator; insufficient without claim_token.",
+    },
+    "claim_token": {
+        "type": "string",
+        "minLength": 32,
+        "maxLength": 256,
+        "pattern": f"^{CLAIM_TOKEN_PREFIX}[A-Za-z0-9_-]+$",
+        "description": (
+            "Per-request capability copied exactly from polling.next_arguments. "
+            "Never reconstruct or transfer it to another task."
+        ),
+    },
+}
 
 
 TOOLS: list[dict[str, Any]] = [
@@ -385,47 +442,9 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 **COMMON_PROPERTIES,
-                "executable": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 1024,
-                    "description": "Absolute executable path or a PATH-resolvable program name.",
-                },
-                "arguments": {
-                    "type": "array",
-                    "maxItems": 128,
-                    "items": {
-                        "type": "string",
-                        "maxLength": 8192,
-                    },
-                    "description": "Exact argument vector. Do not provide a shell-composed argv.",
-                },
-                "working_directory": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 4096,
-                    "description": "Existing absolute working directory.",
-                },
-                "timeout_seconds": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": MAX_COMMAND_TIMEOUT_SECONDS,
-                    "default": DEFAULT_COMMAND_TIMEOUT_SECONDS,
-                    "description": (
-                        "Optional shorter process timeout after approval. The fixed "
-                        "9,000-second relay policy is the authoritative cap."
-                    ),
-                },
-                "environment": {"type": "object", "maxProperties": 64, "additionalProperties": {"type": "string"}},
-                "output_encoding": {"type": "string", "default": "auto", "description": "Output encoding hint: auto, utf-8, utf-16, cp936, or another supported codec."},
-                "response_files": {"type": "array", "maxItems": 128, "items": {"type": "string"}, "description": "Explicit @path response-file arguments to freeze and verify."},
+                **COMMAND_PROPERTIES,
             },
-            "required": [
-                *COMMON_REQUIRED,
-                "executable",
-                "arguments",
-                "working_directory",
-            ],
+            "required": [*COMMON_REQUIRED, *COMMAND_REQUIRED],
             "additionalProperties": False,
         },
         "annotations": {
@@ -447,32 +466,7 @@ TOOLS: list[dict[str, Any]] = [
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "request_id": {
-                    "type": "string",
-                    "pattern": f"^{REQUEST_ID_PREFIX}[A-Za-z0-9]+$",
-                    "description": "Weak request locator; insufficient without claim_token.",
-                },
-                "claim_token": {
-                    "type": "string",
-                    "minLength": 32,
-                    "maxLength": 256,
-                    "pattern": f"^{CLAIM_TOKEN_PREFIX}[A-Za-z0-9_-]+$",
-                    "description": (
-                        "Per-request capability copied exactly from polling.next_arguments. "
-                        "Never reconstruct or transfer it to another task."
-                    ),
-                },
-                "wait_seconds": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": MAX_POLL_WAIT_SECONDS,
-                    "default": DEFAULT_MCP_WAIT_SECONDS,
-                    "description": (
-                        "Zero reads immediately; positive values are bounded per-call seconds."
-                    ),
-                },
-            },
+            "properties": {**CLAIM_PROPERTIES, "wait_seconds": COMMON_PROPERTIES["wait_seconds"]},
             "required": ["request_id", "claim_token"],
             "additionalProperties": False,
         },
@@ -493,20 +487,7 @@ TOOLS: list[dict[str, Any]] = [
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "request_id": {
-                    "type": "string",
-                    "pattern": f"^{REQUEST_ID_PREFIX}[A-Za-z0-9]+$",
-                    "description": "Weak request locator; insufficient without claim_token.",
-                },
-                "claim_token": {
-                    "type": "string",
-                    "minLength": 32,
-                    "maxLength": 256,
-                    "pattern": f"^{CLAIM_TOKEN_PREFIX}[A-Za-z0-9_-]+$",
-                    "description": "Per-request capability returned for this exact request.",
-                },
-            },
+            "properties": CLAIM_PROPERTIES,
             "required": ["request_id", "claim_token"],
             "additionalProperties": False,
         },
@@ -517,10 +498,6 @@ TOOLS: list[dict[str, Any]] = [
             "openWorldHint": False,
         },
     },
-]
-
-
-TOOLS.append(
     {
         "name": "terminate_command",
         "title": "终止已启动的命令",
@@ -532,13 +509,7 @@ TOOLS.append(
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "request_id": {"type": "string", "pattern": f"^{REQUEST_ID_PREFIX}[A-Za-z0-9]+$"},
-                "claim_token": {
-                    "type": "string", "minLength": 32, "maxLength": 256,
-                    "pattern": f"^{CLAIM_TOKEN_PREFIX}[A-Za-z0-9_-]+$",
-                },
-            },
+            "properties": CLAIM_PROPERTIES,
             "required": ["request_id", "claim_token"],
             "additionalProperties": False,
         },
@@ -546,18 +517,14 @@ TOOLS.append(
             "readOnlyHint": False, "destructiveHint": True,
             "idempotentHint": True, "openWorldHint": False,
         },
-    }
-)
-
-
-_command_properties = next(tool for tool in TOOLS if tool["name"] == "request_command_execution")["inputSchema"]["properties"]
-TOOLS.extend([
+    },
     {
         "name": "preflight_command", "title": "检查命令兼容性",
         "description": "Inspect executable resolution, arguments, environment overrides and encoding without submitting or executing a command.",
-        "inputSchema": {"type": "object", "properties": {
-            key: _command_properties[key] for key in ("executable", "arguments", "working_directory", "environment", "output_encoding", "response_files")
-        }, "required": ["executable", "arguments", "working_directory"], "additionalProperties": False},
+        "inputSchema": {
+            "type": "object", "properties": COMMAND_PROPERTIES,
+            "required": COMMAND_REQUIRED, "additionalProperties": False,
+        },
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     },
     {
@@ -573,15 +540,14 @@ TOOLS.extend([
         "name": "read_command_output", "title": "分页读取命令输出",
         "description": "Read bounded output using the request's exact claim. Offsets are raw byte cursors; follow next_offset and retained_start_offset when a gap is reported.",
         "inputSchema": {"type": "object", "properties": {
-            "request_id": {"type": "string", "pattern": f"^{REQUEST_ID_PREFIX}[A-Za-z0-9]+$"},
-            "claim_token": {"type": "string", "minLength": 32, "maxLength": 256},
+            **CLAIM_PROPERTIES,
             "stream": {"type": "string", "enum": ["stdout", "stderr"], "default": "stdout"},
             "offset": {"type": "integer", "minimum": 0, "default": 0},
             "limit": {"type": "integer", "minimum": 1, "maximum": 65536, "default": 16384},
         }, "required": ["request_id", "claim_token"], "additionalProperties": False},
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     },
-])
+]
 
 
 def mcp_tool_result(
@@ -728,7 +694,7 @@ def _sync_rpc_claim(
     if not isinstance(relay_request_id, str):
         _forget_rpc_claim(rpc_request_id)
         return
-    if snapshot.get("state") in {"pending", "running"}:
+    if snapshot.get("state") in ACTIVE_STATES:
         _remember_rpc_claim(rpc_request_id, relay_request_id, claim_token)
     else:
         _forget_request_claim(relay_request_id, claim_token)
@@ -808,7 +774,7 @@ def _bounded_wait(arguments: dict[str, Any]) -> int:
     if isinstance(wait, bool) or not isinstance(wait, int):
         raise RelayError("invalid_wait", "wait_seconds must be an integer.")
     if not 0 <= wait <= MAX_POLL_WAIT_SECONDS:
-        raise RelayError("invalid_wait", "wait_seconds must be between zero and 900.")
+        raise RelayError("invalid_wait", f"wait_seconds must be between zero and {MAX_POLL_WAIT_SECONDS}.")
     return wait
 
 
@@ -818,7 +784,7 @@ def _polling_directive(
     wait_seconds: int | None = None,
 ) -> dict[str, Any]:
     state = snapshot.get("state")
-    active = state in {"pending", "running"}
+    active = state in ACTIVE_STATES
     policy = snapshot.get("poll_policy")
     if not isinstance(policy, dict):
         policy = {}
@@ -932,7 +898,7 @@ def _request_and_wait(
         }) from exc
     _sync_rpc_claim(rpc_request_id, snapshot, claim_token)
     _check_cancelled(rpc_request_id)
-    if snapshot.get("state") in {"pending", "running"} and wait_seconds > 0:
+    if snapshot.get("state") in ACTIVE_STATES and wait_seconds > 0:
         try:
             waited = client.call(
                 "wait",
@@ -963,29 +929,35 @@ def _request_and_wait(
             }) from exc
         snapshot = waited["request"]
         _sync_rpc_claim(rpc_request_id, snapshot, claim_token)
-    result = {
-        "ok": True,
-        "request": snapshot,
-        "claim_token": claim_token,
-        "idempotent_replay": bool(submitted.get("idempotent_replay")),
-        "continuation": _continuation_for(snapshot, claim_token, wait_seconds),
-        "polling": _polling_directive(snapshot, claim_token, wait_seconds),
-        "recovery": recovery,
-    }
-    scope_recovery = _scope_recovery_for_snapshot(snapshot)
-    if scope_recovery is not None:
-        result["scope_recovery"] = scope_recovery
+    result = _request_result(snapshot, claim_token, wait_seconds)
+    result["idempotent_replay"] = bool(submitted.get("idempotent_replay"))
+    result["recovery"] = recovery
     if snapshot.get("state") in TERMINAL_STATES:
         _observe_receipt(result, snapshot, claim_token, codex_thread_id, journal=journal)
     return result
 
 
-def _continuation_for(snapshot: dict[str, Any], claim_token: str, wait_seconds: int | None = None) -> str:
+def _request_result(
+    snapshot: dict[str, Any], claim_token: str, wait_seconds: int | None = None,
+) -> dict[str, Any]:
+    """Keep the human-readable continuation and the next tool arguments in sync."""
+    polling = _polling_directive(snapshot, claim_token, wait_seconds)
+    result = {
+        "ok": True,
+        "request": snapshot,
+        "claim_token": claim_token,
+        "polling": polling,
+        "continuation": _continuation_for(snapshot, polling),
+    }
+    if _window_closed(snapshot):
+        result["scope_recovery"] = _scope_recovery("relay_window_closed")
+    return result
+
+
+def _continuation_for(snapshot: dict[str, Any], polling: dict[str, Any]) -> str:
     state = snapshot.get("state")
-    if state in {"pending", "running"}:
-        polling = _polling_directive(snapshot, claim_token, wait_seconds)
-        next_arguments = polling.get("next_arguments", {})
-        wait_seconds = next_arguments.get("wait_seconds", DEFAULT_POLL_WAIT_SECONDS)
+    if state in ACTIVE_STATES:
+        wait_seconds = polling["next_arguments"]["wait_seconds"]
         pending_remaining = polling.get("remaining_seconds")
         pending_suffix = (
             f" The pending deadline has about {pending_remaining} second(s) remaining."
@@ -1011,7 +983,7 @@ def _continuation_for(snapshot: dict[str, Any], claim_token: str, wait_seconds: 
         )
     if state == "completed":
         return "TERMINAL state=completed. Do not call wait_for_authorization again. Inspect exit_code, stdout, stderr, and truncation flags before continuing."
-    if _scope_recovery_for_snapshot(snapshot) is not None:
+    if _window_closed(snapshot):
         return (
             "The request is terminal. Do not call wait_for_authorization again. "
             "The independently launched relay window closed before a decision. Ask the user "
@@ -1055,8 +1027,7 @@ def call_tool(
     if not isinstance(arguments, dict):
         raise RelayError("invalid_arguments", "Tool arguments must be an object.")
     if name == "preflight_command":
-        allowed = {"executable", "arguments", "working_directory", "environment", "output_encoding", "response_files"}
-        if set(arguments) - allowed:
+        if set(arguments) - COMMAND_FIELDS:
             raise RelayError("invalid_arguments", "Unsupported preflight arguments.")
         return RelayClient().call("preflight", payload=arguments, client_instance_id=CLIENT_INSTANCE_ID, codex_thread_id=codex_thread_id)
     if name == "recover_authorization":
@@ -1066,7 +1037,7 @@ def call_tool(
         recovered = RelayClient().call("recover", **arguments, client_instance_id=CLIENT_INSTANCE_ID, codex_thread_id=codex_thread_id)
         snapshot, claim = recovered["request"], recovered["claim_token"]
         _sync_rpc_claim(rpc_request_id, snapshot, claim)
-        result = {**recovered, "recovery": arguments, "polling": _polling_directive(snapshot, claim), "continuation": _continuation_for(snapshot, claim)}
+        result = {**recovered, **_request_result(snapshot, claim), "recovery": arguments}
         _observe_receipt(result, snapshot, claim, codex_thread_id, recovery=arguments)
         return result
     if name == "read_command_output":
@@ -1090,10 +1061,7 @@ def call_tool(
                 codex_thread_id=codex_thread_id,
             )
         except RelayError as exc:
-            recovery_reason = {
-                "broker_unavailable": "relay_window_unavailable",
-                "broker_stopping": "relay_window_closing",
-            }.get(exc.code)
+            recovery_reason = _RECOVERY_REASONS.get(exc.code)
             if recovery_reason is None:
                 raise
             return {
@@ -1120,24 +1088,9 @@ def call_tool(
             "broker_elevated": health.get("broker_elevated"),
             "poll_policy": health.get("poll_policy"),
         }
-    if name == "request_consent":
+    if name in REQUEST_KINDS:
         return _request_and_wait(
-            "consent",
-            arguments,
-            rpc_request_id=rpc_request_id,
-            codex_thread_id=codex_thread_id,
-        )
-    if name == "request_decision":
-        return _request_and_wait(
-            "decision", arguments, rpc_request_id=rpc_request_id,
-            codex_thread_id=codex_thread_id,
-        )
-    if name == "request_command_execution":
-        return _request_and_wait(
-            "command",
-            arguments,
-            rpc_request_id=rpc_request_id,
-            codex_thread_id=codex_thread_id,
+            REQUEST_KINDS[name], arguments, rpc_request_id=rpc_request_id, codex_thread_id=codex_thread_id,
         )
     if name == "wait_for_authorization":
         unknown = set(arguments) - {"request_id", "claim_token", "wait_seconds"}
@@ -1164,21 +1117,8 @@ def call_tool(
             if exc.code == "request_cancelled":
                 raise _cancelled_error(rpc_request_id) from exc
             raise
-        snapshot = response["request"]
-        _sync_rpc_claim(rpc_request_id, snapshot, claim_token)
-        result = {
-            "ok": True,
-            "request": snapshot,
-            "claim_token": claim_token,
-            "continuation": _continuation_for(snapshot, claim_token, wait_seconds),
-            "polling": _polling_directive(snapshot, claim_token, wait_seconds),
-        }
-        scope_recovery = _scope_recovery_for_snapshot(snapshot)
-        if scope_recovery is not None:
-            result["scope_recovery"] = scope_recovery
-        _observe_receipt(result, snapshot, claim_token, codex_thread_id)
-        return result
-    if name in {"cancel_authorization", "terminate_command"}:
+    elif name in {"cancel_authorization", "terminate_command"}:
+        wait_seconds = None
         unknown = set(arguments) - {"request_id", "claim_token"}
         if unknown:
             raise RelayError("invalid_arguments", "Unsupported request control arguments.")
@@ -1191,21 +1131,14 @@ def call_tool(
             client_instance_id=CLIENT_INSTANCE_ID,
             codex_thread_id=codex_thread_id,
         )
-        snapshot = response["request"]
-        _sync_rpc_claim(rpc_request_id, snapshot, claim_token)
-        result = {
-            "ok": True,
-            "request": snapshot,
-            "claim_token": claim_token,
-            "continuation": _continuation_for(snapshot, claim_token),
-            "polling": _polling_directive(snapshot, claim_token),
-        }
-        scope_recovery = _scope_recovery_for_snapshot(snapshot)
-        if scope_recovery is not None:
-            result["scope_recovery"] = scope_recovery
-        _observe_receipt(result, snapshot, claim_token, codex_thread_id)
-        return result
-    raise RelayError("unknown_tool", f"Unknown relay tool: {name}")
+    else:
+        raise RelayError("unknown_tool", f"Unknown relay tool: {name}")
+
+    snapshot = response["request"]
+    _sync_rpc_claim(rpc_request_id, snapshot, claim_token)
+    result = _request_result(snapshot, claim_token, wait_seconds)
+    _observe_receipt(result, snapshot, claim_token, codex_thread_id)
+    return result
 
 
 def handle_request(message: dict[str, Any]) -> dict[str, Any] | None:

@@ -23,14 +23,23 @@ def load_preferences(path: Path) -> dict[str, bool]:
 
 
 def save_preferences(path: Path, values: dict[str, bool]) -> None:
+    preferences = {key: bool(values.get(key, default)) for key, default in DEFAULTS.items()}
+    write_preference_text(path, json.dumps(preferences))
+
+
+def write_preference_text(path: Path, content: str) -> None:
+    """Atomically replace one settings file. Each caller owns its allowed fields."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix="window-", suffix=".tmp", dir=path.parent)
+    fd, temporary = tempfile.mkstemp(prefix=path.stem + "-", suffix=".tmp", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump({key: bool(values.get(key, default)) for key, default in DEFAULTS.items()}, handle)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
+        try:
+            os.chmod(temporary, 0o600)
+        except OSError:
+            pass
         os.replace(temporary, path)
     finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+        Path(temporary).unlink(missing_ok=True)

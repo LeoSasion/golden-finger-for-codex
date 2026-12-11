@@ -286,7 +286,6 @@ class ExperienceUI:
         return body, footer
 
     def show_connection_guide(self) -> None:
-        from relay_broker import collect_install_diagnostics
         window = self._experience_window("guide", "接入检查 · 跑通第一次问询")
         if window is None:
             return
@@ -306,7 +305,7 @@ class ExperienceUI:
         snapshot = {}
         def refresh():
             snapshot.clear()
-            snapshot.update(collect_install_diagnostics(self.server))
+            snapshot.update(self._diagnostic_snapshot())
             for index, ((name, state, hint), (heading, detail)) in enumerate(zip(connection_steps(snapshot), rows), 1):
                 heading.configure(text=f"{index}. {name} · {state}")
                 detail.configure(text=hint)

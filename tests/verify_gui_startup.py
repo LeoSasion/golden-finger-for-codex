@@ -196,12 +196,13 @@ class OwnedGui:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--package", type=Path, default=Path("dist/golden-finger-0.3.1"))
-    parser.add_argument("--output", type=Path, default=Path("build/gui-startup-031-result.json"))
+    workspace = Path(__file__).resolve().parents[1]
+    version = json.loads((workspace / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8"))["version"]
+    parser.add_argument("--package", type=Path, default=workspace / "dist" / f"golden-finger-{version}")
+    parser.add_argument("--output", type=Path, default=workspace / "build" / "gui-startup-result.json")
     parser.add_argument("--restart", action="store_true", help="Also reopen the fixture using the real Windows lifecycle calls")
     options = parser.parse_args()
     require(os.name == "nt", "windows_required")
-    workspace = Path(__file__).resolve().parents[1]
     build = (workspace / "build").resolve()
     build.mkdir(exist_ok=True)
     output = options.output.resolve()

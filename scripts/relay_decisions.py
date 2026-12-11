@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from relay_protocol import RelayError, _bounded_text, _reject_unknown_fields
+from relay_validation import RelayError, bounded_text, reject_unknown_fields
 
 
 def normalize_decision(payload: dict[str, Any]) -> dict[str, Any]:
@@ -15,12 +15,12 @@ def normalize_decision(payload: dict[str, Any]) -> dict[str, Any]:
         raise RelayError("invalid_decision", "decision_type must be boolean or single_select.")
     result: dict[str, Any] = {"decision_type": kind}
     if "question_id" in payload:
-        result["question_id"] = _bounded_text(payload["question_id"], "question_id", maximum=128)
+        result["question_id"] = bounded_text(payload["question_id"], "question_id", maximum=128)
     if kind == "boolean":
         if "options" in payload:
             raise RelayError("invalid_decision", "Boolean questions cannot carry selection options.")
-        result["true_label"] = _bounded_text(payload.get("true_label", "是"), "true_label", maximum=200)
-        result["false_label"] = _bounded_text(payload.get("false_label", "否"), "false_label", maximum=200)
+        result["true_label"] = bounded_text(payload.get("true_label", "是"), "true_label", maximum=200)
+        result["false_label"] = bounded_text(payload.get("false_label", "否"), "false_label", maximum=200)
         if result["true_label"] == result["false_label"]:
             raise RelayError("invalid_decision", "Boolean answer labels must be distinct.")
         return result
@@ -34,8 +34,8 @@ def normalize_decision(payload: dict[str, Any]) -> dict[str, Any]:
     for option in options:
         if not isinstance(option, dict):
             raise RelayError("invalid_decision", "Each option must be an object with id and label.")
-        _reject_unknown_fields(option, {"id", "label", "description", "recommended"})
-        identifier = _bounded_text(option.get("id"), "option.id", maximum=128)
+        reject_unknown_fields(option, {"id", "label", "description", "recommended"})
+        identifier = bounded_text(option.get("id"), "option.id", maximum=128)
         if identifier in identifiers:
             raise RelayError("invalid_decision", "Option ids must be unique.")
         identifiers.add(identifier)
@@ -44,11 +44,11 @@ def normalize_decision(payload: dict[str, Any]) -> dict[str, Any]:
             raise RelayError("invalid_decision", "recommended must be a boolean.")
         item = {
             "id": identifier,
-            "label": _bounded_text(option.get("label"), "option.label", maximum=500),
+            "label": bounded_text(option.get("label"), "option.label", maximum=500),
             "recommended": recommended,
         }
         if "description" in option:
-            item["description"] = _bounded_text(option["description"], "option.description", maximum=1000)
+            item["description"] = bounded_text(option["description"], "option.description", maximum=1000)
         result["options"].append(item)
     return result
 

@@ -110,7 +110,7 @@ Output retention and final serialized JSON size are both bounded. The Broker and
 
 ## preflight_command
 
-Read-only command validation without a request card or execution. Takes executable, arguments, working_directory and optional environment, output_encoding, response_files and timeout_seconds. Returns resolved executable and file hashes, effective override key names, command-line length and noninteractive capability. Command submission validates again. environment values are literal overrides frozen into the request; no shell activation occurs. Explicit @path response_files and direct Node scripts are fingerprinted and rechecked.
+Read-only command validation without a request card or execution. Takes executable, arguments, working_directory and optional environment, output_encoding, response_files and timeout_seconds. Returns resolved executable and file hashes, effective override key names, command-line length and noninteractive capability. Command submission validates again. Environment values are literal overrides frozen into the request. No shell activation occurs. Explicit @path response_files (up to 16 per command) and direct Node scripts are fingerprinted and rechecked.
 
 ## recover_authorization
 

@@ -1,3 +1,4 @@
+import hashlib
 import os
 import json
 from pathlib import Path
@@ -5,15 +6,58 @@ import sys
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from relay_protocol import (RelayError, normalize_request, preflight_command,
+from relay_protocol import (RelayError, fingerprint_executable, fingerprint_script,
+                            normalize_request, preflight_command,
                             windows_command_line_units, merge_execution_environment,
                             normalize_environment, verify_script_dependencies)
 from command_templates import command_template
 
 
 class CommandPreflightTests(unittest.TestCase):
+    def test_fingerprint_contract_for_both_file_kinds(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "fixture"
+            path.write_bytes(b"fixture")
+            for kind, fingerprint, limit in (
+                ("executable", fingerprint_executable, "MAX_EXECUTABLE_BYTES"),
+                ("script", fingerprint_script, "MAX_SCRIPT_BYTES"),
+            ):
+                with self.subTest(kind=kind):
+                    details = {"path": str(path)} if kind == "script" else {}
+                    self.assertEqual(fingerprint(str(path)), (7, hashlib.sha256(b"fixture").hexdigest()))
+                    with patch("relay_protocol." + limit, 6), self.assertRaises(RelayError) as oversized:
+                        fingerprint(str(path))
+                    self.assertEqual(oversized.exception.code, "unsupported_" + kind)
+                    self.assertEqual(oversized.exception.details, details)
+                    before = path.stat()
+                    for field in ("st_ino", "st_size", "st_mtime_ns"):
+                        after = Mock(st_ino=before.st_ino, st_size=before.st_size, st_mtime_ns=before.st_mtime_ns)
+                        setattr(after, field, getattr(before, field) + 1)
+                        with patch.object(Path, "stat", side_effect=[before, after]), self.assertRaises(RelayError) as changed:
+                            fingerprint(str(path))
+                        self.assertEqual(changed.exception.code, kind + "_changed")
+                        self.assertEqual(changed.exception.details, details)
+
+    def test_preflight_and_submission_freeze_the_same_command_fields(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "entry.py").write_text("# fixture")
+            (Path(folder) / "args.txt").write_text("fixture")
+            command = {"executable": sys.executable, "arguments": ["entry.py", "@args.txt"],
+                       "working_directory": folder, "output_encoding": "cp936", "timeout_seconds": 1,
+                       "response_files": ["args.txt"], "environment": {"EXAMPLE": "hidden"}}
+            frozen = normalize_request("command", {**command, "exact_action": "test", "target": "fixture",
+                "risk": "none", "recovery": "none", "idempotency_key": "compare-freeze"})
+            checked = preflight_command(command)
+            for key in ("executable", "executable_sha256", "working_directory", "command_line_utf16_units",
+                        "output_encoding", "script_dependencies"):
+                self.assertEqual(checked[key], frozen[key])
+            self.assertEqual(checked["environment_keys"], ["EXAMPLE"])
+            self.assertNotIn("hidden", str(checked))
+            with self.assertRaises(RelayError):
+                preflight_command({**command, "approved_reply": "yes"})
+
     def test_actual_quoted_windows_limit_and_surrogate_units(self):
         with self.assertRaises(RelayError) as caught:
             windows_command_line_units(sys.executable, ["x" * 8192] * 5)

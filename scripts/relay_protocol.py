@@ -24,7 +24,11 @@ import threading
 import time
 from typing import Any
 
-from release_metadata import VERSION, source_build_id
+from relay_decisions import normalize_decision
+from relay_validation import (
+    RelayError, bounded_integer, bounded_text, reject_unknown_fields, reject_unsafe_display_characters,
+)
+from release_metadata import VERSION, sha256_file, source_build_id
 
 
 PROTOCOL_VERSION = 9
@@ -41,6 +45,11 @@ MAX_PENDING_REQUESTS = 16
 MAX_OUTPUT_BYTES = 262_144
 MAX_EXECUTABLE_BYTES = 1_073_741_824
 MAX_SCRIPT_BYTES = 67_108_864
+MAX_RESPONSE_FILES = 16
+COMMAND_FIELDS = {
+    "executable", "arguments", "working_directory", "timeout_seconds",
+    "environment", "output_encoding", "response_files",
+}
 SCRIPT_EXTENSIONS = frozenset({".bat", ".cmd", ".ps1", ".py", ".pyw", ".js", ".mjs", ".cjs"})
 MIN_APPROVAL_EXPIRY_SECONDS = 10
 DEFAULT_APPROVAL_EXPIRY_SECONDS = 9_000
@@ -53,6 +62,7 @@ MAX_POLL_WAIT_SECONDS = 900
 MIN_PENDING_POLL_CYCLES = 10
 DEFAULT_PENDING_POLL_CYCLES = 10
 MAX_PENDING_POLL_CYCLES = 10
+ACTIVE_STATES = frozenset({"pending", "running"})
 TERMINAL_STATES = {
     "answered",
     "approved",
@@ -64,34 +74,6 @@ TERMINAL_STATES = {
     "timed_out",
     "terminated",
 }
-
-
-class RelayError(Exception):
-    """A stable error safe to return across the local protocol."""
-
-    def __init__(
-        self,
-        code: str,
-        message: str,
-        *,
-        details: dict[str, Any] | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.details = details or {}
-
-    def as_dict(self) -> dict[str, Any]:
-        result: dict[str, Any] = {
-            "ok": False,
-            "error": {
-                "code": self.code,
-                "message": self.message,
-            },
-        }
-        if self.details:
-            result["error"]["details"] = self.details
-        return result
 
 
 def json_ascii(value: Any) -> str:
@@ -366,90 +348,8 @@ def remove_endpoint_if_owned(pid: int, token: str) -> None:
             pass
 
 
-def _bounded_text(
-    value: Any,
-    field: str,
-    *,
-    minimum: int = 1,
-    maximum: int,
-) -> str:
-    if not isinstance(value, str):
-        raise RelayError("invalid_request", f"{field} must be a string.")
-    normalized = value.strip()
-    if not (minimum <= len(normalized) <= maximum):
-        raise RelayError(
-            "invalid_request",
-            f"{field} must contain between {minimum} and {maximum} characters.",
-        )
-    _reject_unsafe_display_characters(normalized, field)
-    return normalized
-
-
-def _reject_unsafe_display_characters(value: str, field: str) -> None:
-    """Reject characters that can make displayed text disagree with its order."""
-
-    unsafe_codepoints = {
-        0x061C,
-        0x200B,
-        0x200C,
-        0x200D,
-        0x200E,
-        0x200F,
-        0x202A,
-        0x202B,
-        0x202C,
-        0x202D,
-        0x202E,
-        0x2066,
-        0x2067,
-        0x2068,
-        0x2069,
-        0xFEFF,
-    }
-    for character in value:
-        codepoint = ord(character)
-        if (
-            codepoint == 0
-            or codepoint == 0x7F
-            or 0xD800 <= codepoint <= 0xDFFF
-            or codepoint in unsafe_codepoints
-            or (codepoint < 0x20 and character not in "\t\n\r")
-        ):
-            raise RelayError(
-                "unsafe_display_text",
-                f"{field} contains a control character that cannot be displayed safely.",
-            )
-
-
-def _bounded_integer(
-    value: Any,
-    field: str,
-    *,
-    minimum: int,
-    maximum: int,
-) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise RelayError("invalid_request", f"{field} must be an integer.")
-    if not (minimum <= value <= maximum):
-        raise RelayError(
-            "invalid_request",
-            f"{field} must be between {minimum} and {maximum}.",
-        )
-    return value
-
-
-def _reject_unknown_fields(payload: dict[str, Any], allowed: set[str]) -> None:
-    unknown = sorted(set(payload) - allowed)
-    if unknown:
-        raise RelayError(
-            "invalid_request",
-            "The request contains unsupported fields.",
-            details={"fields": unknown},
-        )
-
-
 def _resolve_executable(value: Any, *, search_path: str | None = None, working_directory: Path | None = None) -> str:
-    requested = _bounded_text(value, "executable", maximum=1_024)
+    requested = bounded_text(value, "executable", maximum=1_024)
     requested_path = Path(requested)
     if requested_path.is_absolute():
         resolved = requested_path
@@ -496,100 +396,44 @@ def _resolve_executable(value: Any, *, search_path: str | None = None, working_d
     return str(resolved)
 
 
-def fingerprint_executable(executable: str) -> tuple[int, str]:
-    """Return a bounded size and SHA-256 fingerprint for an executable file."""
+def _fingerprint_file(path: Path, *, script: bool) -> tuple[int, str]:
+    """Use one stat/hash/stat check for both kinds, keeping their error contracts."""
+    kind = "script" if script else "executable"
+    subject = "A direct script dependency" if script else "The executable"
+    readable = subject if script else "The resolved executable"
+    details = {"path": str(path)} if script else None
+    limit = MAX_SCRIPT_BYTES if script else MAX_EXECUTABLE_BYTES
+    try:
+        before = path.stat()
+    except OSError as exc:
+        raise RelayError(f"{kind}_not_found", f"{readable} can no longer be read.", details=details) from exc
+    if not stat.S_ISREG(before.st_mode):
+        raise RelayError("invalid_request", f"{subject} is not a regular file.", details=details)
+    if before.st_size > limit:
+        size = "64 MiB" if script else "1 GiB"
+        raise RelayError(
+            f"unsupported_{kind}", f"{subject} exceeds the {size} fingerprinting limit.", details=details,
+        )
+    try:
+        digest = sha256_file(path)
+        after = path.stat()
+    except OSError as exc:
+        raise RelayError(
+            f"{kind}_unreadable", f"{readable} could not be fingerprinted.", details=details,
+        ) from exc
+    if (after.st_size, after.st_mtime_ns, after.st_ino) != (before.st_size, before.st_mtime_ns, before.st_ino):
+        raise RelayError(
+            f"{kind}_changed", f"{subject} changed while it was being fingerprinted.", details=details,
+        )
+    return before.st_size, digest
 
-    path = Path(executable)
-    try:
-        file_stat = path.stat()
-    except OSError as exc:
-        raise RelayError(
-            "executable_not_found",
-            "The resolved executable can no longer be read.",
-        ) from exc
-    if not stat.S_ISREG(file_stat.st_mode):
-        raise RelayError("invalid_request", "The executable is not a regular file.")
-    if file_stat.st_size > MAX_EXECUTABLE_BYTES:
-        raise RelayError(
-            "unsupported_executable",
-            "The executable exceeds the 1 GiB fingerprinting limit.",
-        )
-    digest = hashlib.sha256()
-    try:
-        with path.open("rb") as handle:
-            while True:
-                chunk = handle.read(1_048_576)
-                if not chunk:
-                    break
-                digest.update(chunk)
-        final_stat = path.stat()
-    except OSError as exc:
-        raise RelayError(
-            "executable_unreadable",
-            "The resolved executable could not be fingerprinted.",
-        ) from exc
-    if (
-        final_stat.st_size != file_stat.st_size
-        or final_stat.st_mtime_ns != file_stat.st_mtime_ns
-        or final_stat.st_ino != file_stat.st_ino
-    ):
-        raise RelayError(
-            "executable_changed",
-            "The executable changed while it was being fingerprinted.",
-        )
-    return file_stat.st_size, digest.hexdigest()
+
+def fingerprint_executable(executable: str) -> tuple[int, str]:
+    return _fingerprint_file(Path(executable), script=False)
 
 
 def fingerprint_script(script_path: str) -> tuple[int, str]:
-    """Return a bounded size and SHA-256 fingerprint for one direct script input."""
-
-    path = Path(script_path)
-    try:
-        file_stat = path.stat()
-    except OSError as exc:
-        raise RelayError(
-            "script_not_found",
-            "A direct script dependency can no longer be read.",
-            details={"path": str(path)},
-        ) from exc
-    if not stat.S_ISREG(file_stat.st_mode):
-        raise RelayError(
-            "invalid_request",
-            "A direct script dependency is not a regular file.",
-            details={"path": str(path)},
-        )
-    if file_stat.st_size > MAX_SCRIPT_BYTES:
-        raise RelayError(
-            "unsupported_script",
-            "A direct script dependency exceeds the 64 MiB fingerprinting limit.",
-            details={"path": str(path)},
-        )
-    digest = hashlib.sha256()
-    try:
-        with path.open("rb") as handle:
-            while True:
-                chunk = handle.read(1_048_576)
-                if not chunk:
-                    break
-                digest.update(chunk)
-        final_stat = path.stat()
-    except OSError as exc:
-        raise RelayError(
-            "script_unreadable",
-            "A direct script dependency could not be fingerprinted.",
-            details={"path": str(path)},
-        ) from exc
-    if (
-        final_stat.st_size != file_stat.st_size
-        or final_stat.st_mtime_ns != file_stat.st_mtime_ns
-        or final_stat.st_ino != file_stat.st_ino
-    ):
-        raise RelayError(
-            "script_changed",
-            "A direct script dependency changed while it was being fingerprinted.",
-            details={"path": str(path)},
-        )
-    return file_stat.st_size, digest.hexdigest()
+    return _fingerprint_file(Path(script_path), script=True)
 
 
 def _script_argument_candidates(
@@ -784,6 +628,116 @@ def windows_command_line_units(executable: str, arguments: list[str]) -> int:
     return units
 
 
+def _normalize_arguments(arguments: Any) -> list[str]:
+    if not isinstance(arguments, list):
+        raise RelayError("invalid_request", "arguments must be an array of strings.")
+    if len(arguments) > 128:
+        raise RelayError("invalid_request", "arguments contains too many entries.")
+    normalized_arguments: list[str] = []
+    total_argument_characters = 0
+    for index, argument in enumerate(arguments):
+        if not isinstance(argument, str):
+            raise RelayError(
+                "invalid_request",
+                f"arguments[{index}] must be a string.",
+            )
+        if len(argument) > 8_192:
+            raise RelayError(
+                "invalid_request",
+                f"arguments[{index}] is too long.",
+            )
+        reject_unsafe_display_characters(argument, f"arguments[{index}]")
+        normalized_arguments.append(argument)
+        total_argument_characters += len(argument)
+    if total_argument_characters > 65_536:
+        raise RelayError("invalid_request", "arguments are too large.")
+    return normalized_arguments
+
+
+def _resolve_working_directory(value: Any) -> Path:
+    working_directory = bounded_text(value, "working_directory", maximum=4_096)
+    working_path = Path(working_directory)
+    if not working_path.is_absolute():
+        raise RelayError(
+            "invalid_request",
+            "working_directory must be an absolute path.",
+        )
+    try:
+        resolved_working_path = working_path.resolve(strict=True)
+    except (FileNotFoundError, OSError) as exc:
+        raise RelayError(
+            "working_directory_not_found",
+            "working_directory does not exist.",
+        ) from exc
+    if not resolved_working_path.is_dir():
+        raise RelayError(
+            "invalid_request",
+            "working_directory does not resolve to a directory.",
+        )
+    return resolved_working_path
+
+
+def _normalize_command(payload: dict[str, Any]) -> dict[str, Any]:
+    """Resolve and fingerprint exactly the same inputs for preview and submission."""
+    normalized_arguments = _normalize_arguments(payload.get("arguments"))
+    resolved_working_path = _resolve_working_directory(payload.get("working_directory"))
+    environment = normalize_environment(payload.get("environment"))
+    merged_environment = merge_execution_environment(environment)
+    resolved_executable = _resolve_executable(
+        payload.get("executable"), search_path=merged_environment.get("PATH"),
+        working_directory=resolved_working_path,
+    )
+    command_line_units = windows_command_line_units(resolved_executable, normalized_arguments)
+    executable_size, executable_sha256 = fingerprint_executable(resolved_executable)
+    _enforce_protected_boundary(resolved_executable, normalized_arguments)
+    response_files = payload.get("response_files", [])
+    if not isinstance(response_files, list) or len(response_files) > MAX_RESPONSE_FILES:
+        raise RelayError("invalid_request", f"response_files must be an array of at most {MAX_RESPONSE_FILES} paths.")
+    response_names = [bounded_text(value, "response_files", maximum=4096) for value in response_files]
+    for name in response_names:
+        if "@" + name not in normalized_arguments:
+            raise RelayError("invalid_request", "Each response file must appear as an exact @path argument.")
+    frozen: dict[str, Any] = {
+        "executable": resolved_executable,
+        "executable_size": executable_size,
+        "executable_sha256": executable_sha256,
+        "arguments": normalized_arguments,
+        "working_directory": str(resolved_working_path),
+        "execution_environment": environment,
+        "output_encoding": normalize_output_encoding(payload.get("output_encoding")),
+        "command_line_utf16_units": command_line_units,
+        "script_dependencies": freeze_script_dependencies(
+            resolved_executable,
+            normalized_arguments,
+            str(resolved_working_path),
+            response_arguments=frozenset("@" + name for name in response_names),
+        ),
+        "timeout_seconds": bounded_integer(
+            payload.get("timeout_seconds", DEFAULT_COMMAND_TIMEOUT_SECONDS),
+            "timeout_seconds",
+            minimum=1,
+            maximum=MAX_COMMAND_TIMEOUT_SECONDS,
+        ),
+    }
+    for name in response_names:
+        path = Path(name)
+        path = path if path.is_absolute() else resolved_working_path / path
+        try:
+            path = path.resolve(strict=True)
+        except OSError as exc:
+            raise RelayError("script_not_found", "Response file is unavailable.") from exc
+        size, digest = fingerprint_script(str(path))
+        frozen["script_dependencies"].append({
+            "argument_index": normalized_arguments.index("@" + name),
+            "argument_value": name,
+            "path": str(path),
+            "size": size,
+            "sha256": digest,
+            "kind": "response_file",
+        })
+    return frozen
+
+
 def normalize_request(kind: Any, payload: Any) -> dict[str, Any]:
     """Validate, resolve, and freeze a request before it is displayed."""
 
@@ -808,55 +762,47 @@ def normalize_request(kind: Any, payload: Any) -> dict[str, Any]:
         if kind == "consent"
         else {"decision_type", "question_id", "options", "true_label", "false_label"}
         if kind == "decision"
-        else {
-            "executable",
-            "arguments",
-            "working_directory",
-            "timeout_seconds",
-            "environment",
-            "output_encoding",
-            "response_files",
-        }
+        else COMMAND_FIELDS
     )
-    _reject_unknown_fields(payload, common_fields | kind_fields)
+    reject_unknown_fields(payload, common_fields | kind_fields)
 
     frozen: dict[str, Any] = {
         "kind": kind,
-        "exact_action": _bounded_text(
+        "exact_action": bounded_text(
             payload.get("exact_action"),
             "exact_action",
             maximum=4_000,
         ),
-        "target": _bounded_text(payload.get("target"), "target", maximum=2_000),
-        "risk": _bounded_text(payload.get("risk"), "risk", maximum=4_000),
-        "recovery": _bounded_text(
+        "target": bounded_text(payload.get("target"), "target", maximum=2_000),
+        "risk": bounded_text(payload.get("risk"), "risk", maximum=4_000),
+        "recovery": bounded_text(
             payload.get("recovery"),
             "recovery",
             maximum=4_000,
         ),
-        "expires_in_seconds": _bounded_integer(
+        "expires_in_seconds": bounded_integer(
             payload.get("expires_in_seconds", DEFAULT_APPROVAL_EXPIRY_SECONDS),
             "expires_in_seconds",
             minimum=MIN_APPROVAL_EXPIRY_SECONDS,
             maximum=MAX_APPROVAL_EXPIRY_SECONDS,
         ),
-        "idempotency_key": _bounded_text(
+        "idempotency_key": bounded_text(
             payload.get("idempotency_key"),
             "idempotency_key",
             minimum=8,
             maximum=128,
         ),
-        "source_label": _bounded_text(
+        "source_label": bounded_text(
             payload.get("source_label", "Codex current MCP tool call"),
             "source_label",
             maximum=200,
         ),
-        "source_project": _bounded_text(
+        "source_project": bounded_text(
             payload.get("source_project", "(project not supplied)"),
             "source_project",
             maximum=4_096,
         ),
-        "source_task": _bounded_text(
+        "source_task": bounded_text(
             payload.get("source_task", "(task not supplied)"),
             "source_task",
             maximum=300,
@@ -868,109 +814,15 @@ def normalize_request(kind: Any, payload: Any) -> dict[str, Any]:
             if type(payload["manual_only"]) is not bool:
                 raise RelayError("invalid_request", "manual_only must be a boolean.")
             frozen["manual_only"] = payload["manual_only"]
-        frozen["approved_reply"] = _bounded_text(
+        frozen["approved_reply"] = bounded_text(
             payload.get("approved_reply", "同意"),
             "approved_reply",
             maximum=200,
         )
     elif kind == "decision":
-        from relay_decisions import normalize_decision
         frozen.update(normalize_decision(payload))
     else:
-        arguments = payload.get("arguments")
-        if not isinstance(arguments, list):
-            raise RelayError("invalid_request", "arguments must be an array of strings.")
-        if len(arguments) > 128:
-            raise RelayError("invalid_request", "arguments contains too many entries.")
-        normalized_arguments: list[str] = []
-        total_argument_characters = 0
-        for index, argument in enumerate(arguments):
-            if not isinstance(argument, str):
-                raise RelayError(
-                    "invalid_request",
-                    f"arguments[{index}] must be a string.",
-                )
-            if len(argument) > 8_192:
-                raise RelayError(
-                    "invalid_request",
-                    f"arguments[{index}] is too long.",
-                )
-            _reject_unsafe_display_characters(argument, f"arguments[{index}]")
-            normalized_arguments.append(argument)
-            total_argument_characters += len(argument)
-        if total_argument_characters > 65_536:
-            raise RelayError("invalid_request", "arguments are too large.")
-
-        working_directory = _bounded_text(
-            payload.get("working_directory"),
-            "working_directory",
-            maximum=4_096,
-        )
-        working_path = Path(working_directory)
-        if not working_path.is_absolute():
-            raise RelayError(
-                "invalid_request",
-                "working_directory must be an absolute path.",
-            )
-        try:
-            resolved_working_path = working_path.resolve(strict=True)
-        except (FileNotFoundError, OSError) as exc:
-            raise RelayError(
-                "working_directory_not_found",
-                "working_directory does not exist.",
-            ) from exc
-        if not resolved_working_path.is_dir():
-            raise RelayError(
-                "invalid_request",
-                "working_directory does not resolve to a directory.",
-            )
-
-        environment = normalize_environment(payload.get("environment"))
-        merged_environment = merge_execution_environment(environment)
-        resolved_executable = _resolve_executable(payload.get("executable"), search_path=merged_environment.get("PATH"), working_directory=resolved_working_path)
-        command_line_units = windows_command_line_units(resolved_executable, normalized_arguments)
-        executable_size, executable_sha256 = fingerprint_executable(resolved_executable)
-        _enforce_protected_boundary(resolved_executable, normalized_arguments)
-        response_files = payload.get("response_files", [])
-        if not isinstance(response_files, list) or len(response_files) > 16:
-            raise RelayError("invalid_request", "response_files must be an array of at most 16 paths.")
-        response_names = [_bounded_text(value, "response_files", maximum=4096) for value in response_files]
-        for name in response_names:
-            if "@" + name not in normalized_arguments:
-                raise RelayError("invalid_request", "Each response file must appear as an exact @path argument.")
-        frozen.update(
-            {
-                "executable": resolved_executable,
-                "executable_size": executable_size,
-                "executable_sha256": executable_sha256,
-                "arguments": normalized_arguments,
-                "working_directory": str(resolved_working_path),
-                "execution_environment": environment,
-                "output_encoding": normalize_output_encoding(payload.get("output_encoding")),
-                "command_line_utf16_units": command_line_units,
-                "script_dependencies": freeze_script_dependencies(
-                    resolved_executable,
-                    normalized_arguments,
-                    str(resolved_working_path),
-                    response_arguments=frozenset("@" + name for name in response_names),
-                ),
-                "timeout_seconds": _bounded_integer(
-                    payload.get("timeout_seconds", DEFAULT_COMMAND_TIMEOUT_SECONDS),
-                    "timeout_seconds",
-                    minimum=1,
-                    maximum=MAX_COMMAND_TIMEOUT_SECONDS,
-                ),
-            }
-        )
-        for name in response_names:
-            path = Path(name)
-            path = path if path.is_absolute() else resolved_working_path / path
-            try:
-                path = path.resolve(strict=True)
-            except OSError as exc:
-                raise RelayError("script_not_found", "Response file is unavailable.") from exc
-            size, digest = fingerprint_script(str(path))
-            frozen["script_dependencies"].append({"argument_index": normalized_arguments.index("@" + name), "argument_value": name, "path": str(path), "size": size, "sha256": digest, "kind": "response_file"})
+        frozen.update(_normalize_command(payload))
 
     # This hash is what the user sees. Nothing executable is added later.
     frozen["request_hash"] = canonical_hash(frozen)
@@ -980,9 +832,24 @@ def normalize_request(kind: Any, payload: Any) -> dict[str, Any]:
 def preflight_command(payload: Any) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise RelayError("invalid_request", "Preflight arguments must be an object.")
-    _reject_unknown_fields(payload, {"executable", "arguments", "working_directory", "environment", "output_encoding", "response_files", "timeout_seconds"})
-    frozen = normalize_request("command", {**payload, "exact_action": "Read-only command preflight", "target": "Proposed command", "risk": "No execution", "recovery": "No effects", "idempotency_key": "preflight-only"})
-    return {"ok": True, "executed": False, "executable": frozen["executable"], "executable_sha256": frozen["executable_sha256"], "working_directory": frozen["working_directory"], "command_line_utf16_units": frozen["command_line_utf16_units"], "environment_keys": sorted(frozen["execution_environment"]), "output_encoding": frozen["output_encoding"], "script_dependencies": frozen["script_dependencies"], "interactive_stdin": False, "note": "Preflight is not approval; submit the exact command separately. Environment overrides are literal strings; other variables inherit the window environment."}
+    reject_unknown_fields(payload, COMMAND_FIELDS)
+    frozen = _normalize_command(payload)
+    return {
+        "ok": True,
+        "executed": False,
+        "executable": frozen["executable"],
+        "executable_sha256": frozen["executable_sha256"],
+        "working_directory": frozen["working_directory"],
+        "command_line_utf16_units": frozen["command_line_utf16_units"],
+        "environment_keys": sorted(frozen["execution_environment"]),
+        "output_encoding": frozen["output_encoding"],
+        "script_dependencies": frozen["script_dependencies"],
+        "interactive_stdin": False,
+        "note": (
+            "Preflight is not approval; submit the exact command separately. "
+            "Environment overrides are literal strings; other variables inherit the window environment."
+        ),
+    }
 
 
 class RelayClient:
