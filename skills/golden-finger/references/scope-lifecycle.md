@@ -1,39 +1,28 @@
 # Scope and window lifecycle
 
-Golden Finger scope is a routing preference: it says when Codex should prefer this Skill for a future eligible request. It is never standing consent, never changes sandbox or native approval policy, and never authorizes a command or natural-language action. The Broker does not persist or authenticate scope.
+The project binding is a routing preference. Each pending action needs its own decision. The host owns the sandbox and native approval policy. The Broker does not persist or authenticate the binding.
 
-The plugin runtime and the routing scope are separate layers. Golden Finger must be installed and enabled in the user's personal/global Codex plugin environment before `project` or `global` scope can work across projects. A repository checkout or a project-local plugin copy is development source only. An `AGENTS.md` marker never installs or embeds the Skill; it only tells a task that already has access to the installed plugin when to use it. If the runtime is not globally available, explain this limitation and do not claim that a project/global marker makes it available elsewhere.
+## First activation and unbinding
 
-## First-use choice
+Resolve the actual root of the Codex project selected by the user. Use the current saved project or an explicitly named project; a projectless task's output directory does not count. If the user asks to activate Golden Finger in the current project or explicitly loads it for that project, bind it immediately and disclose the target. Do not offer user-wide activation. If the project is unknown, ask which project to bind before calling the relay.
 
-If the current Codex task has no explicit choice and no applicable marked block in the active Codex instruction file, ask in ordinary conversation before calling any relay tool:
+Use `bin/GoldenFingerSetup.exe` from the complete package. With the source checkout use `python scripts/install_release.py` in its place.
 
-> 首次使用 Codex金手指。请选择引用范围：仅本次 / 当前任务（推荐） / 当前项目 `<absolute-root>` / 所有项目 / 暂不使用。这个选择只决定以后何时调用金手指，不代表同意任何操作；每笔动作仍需单独的冻结请求，由窗口按手动选择或自动审批等待设置决定；自动回执不代表亲自点击。
-
-Normalize the answer as:
-
-- `once`: only the current eligible request; it ends at that request's terminal outcome or when the user cancels it.
-- `task`: the current Codex task; it ends when the task ends or the user cancels it.
-- `project`: the displayed normalized project root and its future tasks. Offer it only when the root is known, and persist the marked block below in that root's active instruction file.
-- `global`: future tasks for the current user. Persist the marked block below in the active instruction file under the user's Codex home.
-- `cancelled`: do not route through Golden Finger in the proposed scope. This is not rejection of a pending action.
-
-If the user's invoking message already selects an unambiguous scope, confirm the normalized choice and do not ask twice. Do not silently expand an unanswered or ambiguous choice. `task` is only a recommendation, not an automatic default.
-
-## Persistent AGENTS block
-
-For `project` or `global`, first resolve the target level: the normalized project root or the user's Codex home. If `AGENTS.override.md` already exists at that level, it is the active file and must receive the block; otherwise use `AGENTS.md`. Never write an inactive sibling `AGENTS.md` behind an existing override. Disclose that exact destination and effect before writing. If the active destination cannot be inspected or safely updated, do not claim persistence; keep the choice task-local or ask the user how to proceed. Preserve all unrelated instructions and add or update only this marked block:
-
-```md
-<!-- golden-finger-scope:start -->
-## Codex金手指使用作用域
-
-- The user selected `$golden-finger` as a routing preference for this AGENTS.md scope. For each eligible action or semantic yes/no or ordered single-select question, follow the installed Skill, require a separate one-time window decision, and never treat this scope as action authorization. Agreement selects the original first option without reordering.
-- If the independent window is unavailable, fail closed and ask whether to start it and keep this scope or remove this marked scope block. Do not use the relay for its own lifecycle or as a substitute for native Codex approval.
-<!-- golden-finger-scope:end -->
+```powershell
+GoldenFingerSetup.exe project-status --project-root '<absolute-project-root>'
+GoldenFingerSetup.exe bind-project --project-root '<absolute-project-root>'
+GoldenFingerSetup.exe unbind-project --project-root '<absolute-project-root>'
 ```
 
-Do not copy the whole Skill into an instruction file. On scope cancellation, remove only this exact marked block from the same disclosed active file under the applicable filesystem/native approval rules. A scope-file edit is relay bootstrap/configuration and must not be routed through the relay itself.
+The helper adds or updates the section between `<!-- golden-finger-scope:start -->` and `<!-- golden-finger-scope:end -->` in the project's `AGENTS.md`. If the project already has an `AGENTS.override.md`, use that effective file. Unbinding removes only the marked section from both project-root instruction files so switching files later cannot reactivate an old binding. Use ordinary filesystem approval for these configuration edits. Installing the runtime makes the Skill and MCP available. Activation is a separate project action. If the marker is already present in an active task after unbinding, confirm the live files and obey the unbound status.
+
+The marked section sends ordinary semantic questions to `request_decision` and planned system permission requests to `request_consent` before initiating native permission approval. Native cards that already exist must be handled in the host. This flow does not alter permission policy or grant access.
+
+## Remaining approval cards in Full Access
+
+- Route ordinary yes/no and ordered single-select questions before emitting a host card, regardless of the Codex approval mode. Full Access typically removes local command escalations. Free-text, multi-select and already displayed cards continue through the host.
+- The bundled `PermissionRequest` hook can mediate an eligible local `send_message_to_thread` approval in Full Access when Codex dispatches it to the trusted hook. The user must already have authorized sending that exact message under the tool's own rules. The hook shows the local destination and complete message arguments and accepts only a manual click. It returns a decision to Codex, which controls execution.
+- For a connector or Desktop approval the host does not dispatch, identify the blocked action and leave that card to the user. Cancelled, denied or expired hook requests stay closed. Never replay them or change permissions to make the action run.
 
 ## Window health and recovery
 
@@ -62,6 +51,6 @@ For start:
 
 For cancel:
 
-- Mark `once` or `task` inactive in the current task. For `project` or `global`, remove only the marked block from the same disclosed active `AGENTS.override.md` or `AGENTS.md` path.
+- Run `unbind-project` for this project, then confirm the binding is inactive before using the ordinary question flow.
 - If a request is still known to be `pending` and reachable, cancel it with its exact claim. If the Broker is unavailable, abandon it locally and do not replay it.
 - Never claim that cancelling scope revoked an `approved` or `running` action. Scope cancellation is neither approval nor rejection of the current action; leave that action unapproved and stop unless the user chooses a fresh ordinary path.

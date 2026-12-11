@@ -23,6 +23,7 @@ import queue
 import threading
 import time
 from typing import Any, BinaryIO, Callable
+from uuid import uuid4
 
 from codex_lifecycle import extract_codex_thread_id, normalize_codex_thread_id
 from relay_recovery import recovery_journal
@@ -45,6 +46,7 @@ from relay_protocol import (
     fit_wire_response,
     json_ascii,
     new_client_instance_id,
+    normalize_request,
     canonical_hash,
     validate_recovery_token,
 )
@@ -93,17 +95,19 @@ SUPPORTED_MCP_PROTOCOLS = (
 SERVER_INSTRUCTIONS = (
     "Codex金手指是面向 Yes工程师的人机授权中继，只请求一次、精确、可见的人类决定。它不替代 Codex 原生审批或沙箱，"
     "不提供 standing consent，也不得用于启动/控制 Codex、App Server、任务、数据库或 "
-    "rollout。首次采用时必须先在普通对话中约定金手指的使用作用域；作用域只决定何时路由，"
+    "rollout。首次启用时只绑定用户选定的 Codex 项目，绑定保存在项目指令文件中，也可解绑；项目绑定只决定何时路由，"
     "绝不是动作授权。窗口必须由用户独立启动；每次准备提交前先检查 relay_health。不可达时"
     "失败关闭，并让用户选择启动窗口后保留作用域，或取消作用域；不得自动启动、不得把取消"
     "作用域解释为批准或拒绝当前动作。request_decision 按完整语义归一化普通是/否和有序选项问询，"
-    "不要求源参数是布尔类型，也不依赖关键词；同意选择原始第一项。answered 的布尔 false 也是有效答案。"
-    "不能接管已经显示的宿主卡片。request_consent 返回当前工具"
+    "不要求源参数是布尔类型，也不依赖关键词；同意选择原始第一项，选其他时以实际返回的选项为准。"
+    "answered 的布尔 false 也是有效答案。对于适用的新版 request_user_input 和 request_user_input_async 问询，先走本中继。"
+    "首次安装引导用户在信任的项目中手动选择完全访问。已显示的宿主卡片由宿主处理；受信任的 PermissionRequest Hook 仅处理宿主实际分发且受支持的请求。"
+    "当前环境仍要求申请系统权限时，先用 request_consent 确认确切动作和理由，再发起原生权限申请。request_consent 返回当前工具"
     "调用里的文本决定；request_command_execution 经窗口手动或配置的自动审批后以 shell=False 执行"
     "冻结的 executable+arguments。中继是拉取式机制，不会唤醒已经结束的 Codex 回合。"
-    "pending/running 是非终态：必须保持当前回合，逐字复用 polling.next_arguments "
-    "wait_for_authorization，直到 answered/completed/approved/rejected/cancelled/expired/failed/"
-    "timed_out/terminated；活动状态下不得返回最终答复、不得让用户额外发送‘已完成’，也不要以新 key "
+    "收到 answered 或 polling.terminal=true 就停止轮询并使用终态结果。只有 pending/running 且包含 "
+    "polling.next_arguments 时，才保持当前回合并将这些参数原样传给 wait_for_authorization。"
+    "活动状态下不得返回最终答复、不得让用户额外发送‘已完成’，也不要以新 key "
     "重提或把 request_id/claim_token 转交其他任务。request_id 仅用于定位，claim_token 才是"
     "当前请求的认领凭据。中继只返回自身启动的命令结果，不能观察由其他终端或服务启动的进程；"
     "这不限制它在精确一次性批准后自行启动允许的有界测试或测试 supervisor。"
@@ -334,6 +338,7 @@ TOOLS: list[dict[str, Any]] = [
             "Keep the full original question and option order. A GUI agreement or configured automatic timer "
             "returns true or the FIRST original option, regardless of recommended labels. Boolean rejection "
             "answers false; single_select rejection chooses nothing. Stop cancels without an answer. "
+            "The window can explicitly submit a different listed option; use its returned ID and index. "
             "An answered result records only this question's answer and executes no program. "
             "Read receipt.approval_mode: automatic is not evidence of a human click. "
             "This does not intercept existing host cards or replace native Codex permission approvals. "
@@ -438,6 +443,7 @@ TOOLS: list[dict[str, Any]] = [
             "Reuse the original request_id plus claim_token instead of submitting a "
             "duplicate. request_id alone is insufficient. If state is still pending/running, "
             "keep this Codex turn open and follow polling.next_arguments exactly."
+            " Call this tool only while request.state is pending/running; stop when polling.terminal is true."
         ),
         "inputSchema": {
             "type": "object",
@@ -823,6 +829,7 @@ def _polling_directive(
     directive: dict[str, Any] = {
         "terminal": not active,
         "must_continue_current_turn": active,
+        "do_not_poll": not active,
     }
     if active:
         directive.update(
@@ -994,23 +1001,25 @@ def _continuation_for(snapshot: dict[str, Any], claim_token: str, wait_seconds: 
             f"another message, or resubmit with a new idempotency key.{pending_suffix}"
         )
     if state == "approved":
-        return "Use only result.reply_text as the answer to this exact consent request."
+        return "TERMINAL state=approved. Do not call wait_for_authorization again. Use only result.reply_text as the answer to this exact consent request."
     if state == "answered":
         return (
+            "TERMINAL state=answered. Do not call wait_for_authorization again. "
             "Use result.answer for this exact original question. Boolean false is a valid answer, not a failed call. "
             "single_select selected_index is zero-based in the original option order. Continue the task using that "
             "answer without treating it as permission for unrelated actions or a native approval."
         )
     if state == "completed":
-        return "Inspect exit_code, stdout, stderr, and truncation flags before continuing."
+        return "TERMINAL state=completed. Do not call wait_for_authorization again. Inspect exit_code, stdout, stderr, and truncation flags before continuing."
     if _scope_recovery_for_snapshot(snapshot) is not None:
         return (
+            "The request is terminal. Do not call wait_for_authorization again. "
             "The independently launched relay window closed before a decision. Ask the user "
             "whether to start the window and keep the agreed routing scope, or cancel that "
             "scope. Neither choice approves or rejects the interrupted action, and a restarted "
             "broker cannot resume this request."
         )
-    return "The request is terminal. Do not perform the proposed action unless state permits it."
+    return "The request is terminal. Do not call wait_for_authorization again. Do not perform the proposed action unless state permits it."
 
 
 def _observe_receipt(result, snapshot, claim, codex_thread_id, *, recovery=None, journal=None):
@@ -1537,10 +1546,113 @@ def serve(input_stream: BinaryIO, dispatcher: McpDispatcher) -> None:
         dispatcher.dispatch(message)
 
 
+PERMISSION_HOOK_COMMAND = "Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber"
+PERMISSION_HOOK_REASON = "是否允许在沙箱外运行这条 PowerShell 只读查询，仅返回 Windows 的 Caption、Version 和 BuildNumber？"
+PERMISSION_HOOK_REPLY = "同意 Codex 执行这一次 Windows 版本查询。"
+PERMISSION_HOOK_THREAD_TOOL = "mcp__codex_app__send_message_to_thread"
+PERMISSION_HOOK_THREAD_REPLY = "同意 Codex 发送这一条跨会话消息。"
+
+
+def _permission_hook_action(event: dict[str, Any], source_thread: str | None) -> dict[str, str] | None:
+    tool = event.get("tool_name")
+    tool_input = event.get("tool_input")
+    if tool in ("Bash", "exec_command"):
+        # Codex also represents managed network approvals as Bash events.
+        if tool_input != {"command": PERMISSION_HOOK_COMMAND, "description": PERMISSION_HOOK_REASON}:
+            return None
+        return {
+            "exact_action": f"允许 Codex 在沙箱外执行一次此 PowerShell 只读查询：{PERMISSION_HOOK_COMMAND}",
+            "target": "本机 Windows 的 Caption、Version、BuildNumber",
+            "risk": "仅显示三个字段。此卡仅接受手动点击。",
+            "approved_reply": PERMISSION_HOOK_REPLY,
+            "source_task": "Windows 版本查询",
+        }
+
+    if (tool != PERMISSION_HOOK_THREAD_TOOL or event.get("permission_mode") != "bypassPermissions"
+            or not source_thread or not isinstance(tool_input, dict)
+            or set(tool_input) != {"hostId", "threadId", "prompt"} or tool_input["hostId"] != "local"):
+        return None
+    destination = normalize_codex_thread_id(tool_input["threadId"])
+    prompt = tool_input["prompt"]
+    if (not destination or destination != tool_input["threadId"] or destination == source_thread
+            or not isinstance(prompt, str) or not prompt.strip()):
+        return None
+    return {
+        "exact_action": "允许 Codex 向另一个本机会话发送一条消息。完整发送参数如下。\n"
+                        + json.dumps(tool_input, ensure_ascii=False, indent=2),
+        "target": f"本机 Codex 会话 {destination}",
+        "risk": "消息会出现在目标会话并可能启动后续工作。请展开详细参数核对全文。",
+        "approved_reply": PERMISSION_HOOK_THREAD_REPLY,
+        "source_task": "发送跨会话消息",
+    }
+
+
+def permission_hook_response(event: Any) -> dict[str, Any]:
+    """Return an exact manual decision through Codex's trusted Windows hook."""
+    if (os.name != "nt" or not isinstance(event, dict)
+            or event.get("hook_event_name") != "PermissionRequest"):
+        return {}
+    thread_id = normalize_codex_thread_id(event.get("session_id"))
+    action = _permission_hook_action(event, thread_id)
+    if action is None:
+        return {}
+    from project_scope import block_span, project_instruction_files
+
+    working_directory = event.get("cwd")
+    if not isinstance(working_directory, str) or not Path(working_directory).is_absolute():
+        return {}
+    try:
+        root, instructions, _ = project_instruction_files(Path(working_directory))
+        if root != Path.cwd().resolve() or not block_span(instructions.read_text(encoding="utf-8-sig")):
+            return {}
+    except (OSError, ValueError):
+        return {}
+
+    consent = {
+        **action,
+        "recovery": "拒绝或停止会阻止本次执行。",
+        "manual_only": True,
+        "expires_in_seconds": 60,
+        "idempotency_key": f"permission-hook-{uuid4().hex}",
+        "source_label": "Codex PermissionRequest Hook",
+        "source_project": str(root),
+    }
+    try:
+        # Let Codex handle any request whose full text cannot fit on the card.
+        normalize_request("consent", consent)
+        if not call_tool("relay_health", {}, codex_thread_id=thread_id).get("reachable"):
+            return {}
+    except RelayError:
+        return {}
+
+    decision = {"behavior": "deny", "message": "金手指未收到本次请求的手动同意。"}
+    try:
+        result = call_tool("request_consent", {**consent, "wait_seconds": 65}, codex_thread_id=thread_id)
+        request = result["request"]
+        receipt = request.get("receipt") or {}
+        if (request.get("state") == "approved" and receipt.get("approval_mode") == "manual"
+                and receipt.get("human_action") == "approved_once"
+                and (request.get("result") or {}).get("reply_text") == consent["approved_reply"]):
+            decision = {"behavior": "allow"}
+    except (RelayError, KeyError):
+        pass
+    return {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Golden Finger MCP connector")
-    parser.add_argument("--self-test-output", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--self-test-output", type=Path)
+    mode.add_argument("--permission-request-hook", action="store_true")
     arguments = parser.parse_args(argv)
+    if arguments.permission_request_hook:
+        raw = sys.stdin.buffer.read(MAX_WIRE_BYTES + 1)
+        try:
+            event = json.loads(raw) if len(raw) <= MAX_WIRE_BYTES else None
+        except (ValueError, RecursionError):
+            event = None
+        print(json_ascii(permission_hook_response(event)))
+        return 0
     if arguments.self_test_output is not None:
         arguments.self_test_output.parent.mkdir(parents=True, exist_ok=True)
         arguments.self_test_output.write_text(json.dumps({

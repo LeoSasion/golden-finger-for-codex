@@ -194,6 +194,15 @@ class ExperienceWindowTests(TestCase):
             self.assertEqual(window.current_request_id, first)
             window.approve_button._native_invoke_pending = False
 
+    def test_focused_decision_button_keeps_its_question_when_another_arrives(self):
+        with contracts.AppearanceTests.hidden_relay() as window, patch.object(window, "_process_auto_approval", return_value=False):
+            first = self.submit(window)
+            window.refresh()
+            window.approve_button._on_focus_in(None)
+            self.submit(window, key="experience-keyboard-arrival")
+            window.refresh()
+            self.assertEqual(window.current_request_id, first)
+
     def test_compact_mode_keeps_controls_and_selection_without_new_refresh_loop(self):
         with contracts.AppearanceTests.hidden_relay() as window, patch("relay_experience_ui.save_preferences") as save:
             request_id = self.submit(window)
@@ -207,15 +216,62 @@ class ExperienceWindowTests(TestCase):
             self.assertTrue(window.approve_button._enabled)
             self.assertEqual(window._auto_approve_wait_seconds, 5)
             window.show_request_queue()
-            self.assertFalse(window._compact_mode)
+            self.assertTrue(window._compact_mode)
+            self.assertFalse(window._compact_layout)
             self.assertTrue(window.task_panel.grid_info())
             self.assertEqual(window.current_request_id, request_id)
-            self.assertEqual(save.call_count, 2)
+            self.assertEqual(window._on_escape(None), "break")
+            self.assertTrue(window._compact_layout)
+            self.assertFalse(window.task_panel.grid_info())
+            self.assertEqual(save.call_count, 1)
             # Only the existing refresh callback is scheduled; mode switching
             # may add layout callbacks but must not multiply refresh loops.
             callbacks = [str(window.root.tk.call("after", "info", job)) for job in window.root.tk.call("after", "info")]
             self.assertLessEqual(sum("refresh" in callback for callback in callbacks),
                                  sum("refresh" in str(window.root.tk.call("after", "info", job)) for job in before if job in window.root.tk.call("after", "info")))
+
+    def test_queue_burst_only_notifies_on_first_pending_question(self):
+        with contracts.AppearanceTests.hidden_relay() as window, patch.object(window, "_process_auto_approval", return_value=False):
+            first = self.submit(window)
+            window.refresh()
+            window._note_decision_interaction()
+            second = self.submit(window, key="experience-focus-second")
+            window.refresh()
+            self.assertEqual(window.current_request_id, first)
+            window._notify_new_request.assert_called_once()
+            for request_id in (first, second):
+                window.store.cancel_from_gui(request_id)
+            window.refresh()
+            self.submit(window, key="experience-focus-next-burst")
+            window.refresh()
+            self.assertEqual(window._notify_new_request.call_count, 2)
+
+    def test_other_options_returns_frozen_choice_only_on_explicit_submit(self):
+        with contracts.AppearanceTests.hidden_relay() as window:
+            request_id = self.submit(window, kind="single_select")
+            window.refresh()
+            window.other_option_button.invoke()
+            picker = window._experience_windows["options"]
+            buttons = {item.cget("text"): item for item in widgets(picker) if isinstance(item, tk.ttk.Button)}
+            radios = [item for item in widgets(picker) if isinstance(item, tk.Radiobutton)]
+            self.assertTrue(buttons["提交答案"].instate(["disabled"]))
+            radios[1].invoke()
+            self.assertEqual(window.store.detail_for_gui(request_id)["state"], "pending")
+            buttons["返回卡片"].invoke()
+            self.assertEqual(window.store.detail_for_gui(request_id)["state"], "pending")
+            window.other_option_button.invoke()
+            picker = window._experience_windows["options"]
+            radios = [item for item in widgets(picker) if isinstance(item, tk.Radiobutton)]
+            second_id = radios[1].cget("value")
+            radios[1].invoke()
+            next(item for item in widgets(picker) if isinstance(item, tk.ttk.Button) and item.cget("text") == "提交答案").invoke()
+            result = window.store.detail_for_gui(request_id)
+            self.assertEqual(result["state"], "answered")
+            self.assertEqual(result["result"]["answer"]["selected_index"], 1)
+            self.assertEqual(result["result"]["answer"]["option_id"], second_id)
+            self.assertEqual(result["receipt"]["human_action"], "selected_option_once")
+            with self.assertRaises(RelayError):
+                window.store.select_option_from_gui(request_id, second_id)
 
     def test_hidden_practice_creates_no_real_request_or_evidence(self):
         with contracts.AppearanceTests.hidden_relay() as window, patch("relay_mcp_server.RelayClient") as client:

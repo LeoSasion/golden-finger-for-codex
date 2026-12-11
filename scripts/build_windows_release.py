@@ -220,6 +220,9 @@ def run_pyinstaller(stage: Path) -> tuple[Path, Path]:
         or not bundled_runtime.is_dir()
     ):
         raise RuntimeError(f"PyInstaller did not produce a complete onedir bundle at {bundle}.")
+    for dependency in ("_tkinter.pyd", "_tcl_data/init.tcl", "_tk_data/tk.tcl"):
+        if not (bundled_runtime / dependency).is_file():
+            raise RuntimeError(f"PyInstaller omitted the Tk runtime file {dependency}. Check Tcl/Tk in the build environment.")
     for source in sorted(bundle.iterdir(), key=lambda path: path.name.casefold()):
         destination = BIN_DIR / source.name
         if destination.exists():
@@ -249,7 +252,7 @@ def release_mcp_config() -> dict[str, object]:
 def copy_plugin_payload(stage: Path, build_id: str) -> None:
     reset_directory(PACKAGE_ROOT, DIST_ROOT)
     BIN_DIR.mkdir(parents=True, exist_ok=True)
-    for directory in (".codex-plugin", "skills", "assets", "docs"):
+    for directory in (".codex-plugin", "skills", "assets", "docs", "hooks"):
         shutil.copytree(
             ROOT / directory,
             PACKAGE_ROOT / directory,
@@ -271,6 +274,12 @@ def copy_plugin_payload(stage: Path, build_id: str) -> None:
         encoding="utf-8",
         newline="\n",
     )
+    hook_path = PACKAGE_ROOT / "hooks" / "hooks.json"
+    hook_config = json.loads(hook_path.read_text(encoding="utf-8"))
+    hook_config["hooks"]["PermissionRequest"][0]["hooks"][0]["commandWindows"] = (
+        r'"%PLUGIN_ROOT%\bin\golden-finger-mcp.exe" --permission-request-hook'
+    )
+    hook_path.write_text(json.dumps(hook_config, indent=2) + "\n", encoding="utf-8", newline="\n")
     (PACKAGE_ROOT / "BUILD-ID.txt").write_text(
         build_id + "\n",
         encoding="ascii",

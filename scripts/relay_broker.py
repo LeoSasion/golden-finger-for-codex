@@ -2030,6 +2030,7 @@ class RequestStore:
                     "source_project": record.frozen["source_project"],
                     "source_task": record.frozen["source_task"],
                     "codex_thread_id": record.codex_thread_id,
+                    "manual_only": record.frozen.get("manual_only", False),
                 }
             )
         self._gui_cache_rows = tuple(rows)
@@ -2478,6 +2479,8 @@ class RequestStore:
                     "decision_already_made",
                     "This request is no longer pending.",
                 )
+            if automatic_wait_seconds is not None and record.frozen.get("manual_only"):
+                raise RelayError("manual_approval_required", "This card requires a manual click.")
             now = iso_timestamp()
             record.receipt = {
                 "decided_at": now,
@@ -2510,6 +2513,31 @@ class RequestStore:
             record.execution_phase = "queued"
             self._mark_gui_changed_locked()
             self._schedule_execution_locked()
+            return record.public_snapshot()
+
+    def select_option_from_gui(self, request_id: str, option_id: str) -> dict[str, Any]:
+        """Answer the frozen question explicitly without approving another action."""
+        with self._condition:
+            if self._shutting_down:
+                raise RelayError("broker_stopping", "窗口正在关闭。")
+            record = self._get_locked(request_id)
+            if record.state != "pending":
+                raise RelayError("decision_already_made", "这张卡片已经结束，答案未提交。")
+            if record.kind != "decision" or record.frozen["decision_type"] != "single_select":
+                raise RelayError("invalid_request_kind", "只有单选题可以选择其他选项。")
+            index = next((i for i, option in enumerate(record.frozen["options"]) if option["id"] == option_id), None)
+            if index is None:
+                raise RelayError("invalid_option", "该选项不属于这张卡片。")
+            now = iso_timestamp()
+            record.result = decision_result(record.frozen, True, option_index=index)
+            record.state = "answered"
+            record.updated_at = now
+            record.terminal_monotonic = time.monotonic()
+            record.receipt = {
+                "human_action": "selected_option_once", "approval_mode": "manual",
+                "decided_at": now, "request_hash": record.request_hash,
+            }
+            self._mark_gui_changed_locked()
             return record.public_snapshot()
 
     def _finish_execution(
@@ -4053,7 +4081,7 @@ class RelayWindow(ExperienceUI):
         width = max(WINDOW_SNAP_MIN_WIDTH, self.root.winfo_width())
         self.auto_approve_status.configure(wraplength=max(200, width - 32))
         layout = responsive_window_layout(width)
-        signature = (width, self._compact_mode, *layout.values())
+        signature = (width, self._compact_layout, *layout.values())
         if not force and signature == self._responsive_layout_signature:
             return
 
@@ -4111,9 +4139,9 @@ class RelayWindow(ExperienceUI):
 
         # Query the actual stretched cards, not their minimum widths. This also
         # keeps previews accurate at intermediate sizes and with native fonts.
+        self._apply_experience_layout()
         self.root.update_idletasks()
         content_width = max(220, width - 32)
-        self._apply_experience_layout()
         left_wrap = max(190, self.task_panel.winfo_width() - 32)
         decision_wrap = max(190, self.decision_panel.winfo_width() - 32)
         self.header_subtitle.configure(wraplength=content_width)
@@ -4132,8 +4160,8 @@ class RelayWindow(ExperienceUI):
             self._content_render_signature = None
         if self._detail_expanded:
             self.detail_panel.grid_configure(
-                column=int(layout["detail_column"]),
-                columnspan=int(layout["detail_columnspan"]),
+                column=0 if self._compact_layout else int(layout["detail_column"]),
+                columnspan=2 if self._compact_layout else int(layout["detail_columnspan"]),
             )
             self.detail_panel.tkraise()
         self.theme_label.configure(
@@ -4242,8 +4270,8 @@ class RelayWindow(ExperienceUI):
         if expanded:
             self.detail_panel.grid(
                 row=0,
-                column=int(layout["detail_column"]),
-                columnspan=int(layout["detail_columnspan"]),
+                column=0 if self._compact_layout else int(layout["detail_column"]),
+                columnspan=2 if self._compact_layout else int(layout["detail_columnspan"]),
                 sticky="nsew",
             )
             self.detail_panel.tkraise()
@@ -4278,6 +4306,9 @@ class RelayWindow(ExperienceUI):
 
     def _on_escape(self, _event: tk.Event[Any]) -> str | None:
         if not self._detail_expanded:
+            if self._queue_expanded:
+                self.show_request_queue()
+                return "break"
             return None
         self._set_detail_expanded(False, restore_focus=True)
         if self.current_request_id is not None:
@@ -4858,7 +4889,9 @@ class RelayWindow(ExperienceUI):
             self._schedule_hit_shield_sync()
 
     def _notify_new_request(self) -> None:
-        if not self._window_preferences.get("raise_on_request", True):
+        if (not self._window_preferences.get("raise_on_request", True)
+                or self._selection_is_protected() or self._auto_approval_modal_depth > 0
+                or self.root.focus_get() is not None):
             self._set_pending_attention(True)
             self._play_notification_sound()
             return
@@ -4879,13 +4912,14 @@ class RelayWindow(ExperienceUI):
 
     def _activate_new_request_window(self) -> None:
         self._activation_job = None
-        if self.closing:
+        if (self.closing or self._selection_is_protected() or self._auto_approval_modal_depth > 0
+                or self.root.focus_get() is not None or self.store.active_counts()[0] == 0):
             return
         if activate_native_window(self.root):
             try:
                 # Put keyboard focus on a non-actionable control. This activates the
                 # top-level without making Enter or Space approve a request.
-                self.tree.focus_set()
+                (self.queue_button if self._compact_layout else self.tree).focus_set()
             except tk.TclError:
                 pass
 
@@ -5062,6 +5096,7 @@ class RelayWindow(ExperienceUI):
         # keep them disabled unless a pending frozen request is selected.
         if mode in {"empty", "task"}:
             self.current_request_id = None
+            self.other_option_button.grid_remove()
             for button in (self.stop_button, self.approve_button, self.reject_button):
                 button.set_state(tk.DISABLED)
         self.decision_stage.grid()
@@ -5266,7 +5301,11 @@ class RelayWindow(ExperienceUI):
             self.auto_approve_status.configure(text="正在查看详情或操作窗口，自动审批暂停；结束后重新计时。")
             return False
         now = time.monotonic()
-        pending_ids = {str(row["request_id"]) for row in rows if row["state"] == "pending"}
+        pending_ids = {
+            str(row["request_id"])
+            for row in rows
+            if row["state"] == "pending" and not row.get("manual_only")
+        }
         self._auto_approve_started_at = {
             request_id: started
             for request_id, started in self._auto_approve_started_at.items()
@@ -5390,8 +5429,9 @@ class RelayWindow(ExperienceUI):
                 self.current_item_id = None
                 self._render_empty_state()
 
-        if newest_request is not None:
+        if newest_request is not None and pending_count and not self._had_pending_requests:
             self._notify_new_request()
+        self._had_pending_requests = pending_count > 0
         self._set_pending_attention(pending_count > 0)
         self._refresh_experience(pending_count)
         self._update_inventory_and_restart(
@@ -5487,6 +5527,11 @@ class RelayWindow(ExperienceUI):
              "风险 · " + self._one_line(frozen.get("risk"), fallback="未标注", limit=110)),
         )
         self.guard_label.configure(text=delivery_copy(detail) if detail["state"] in TERMINAL_STATES else alternative)
+        if (detail["state"] == "pending" and frozen.get("decision_type") == "single_select"
+                and len(frozen["options"]) > 1):
+            self.other_option_button.grid()
+        else:
+            self.other_option_button.grid_remove()
         parameter_count = 6
         if frozen.get("kind") == "command":
             arguments = frozen.get("arguments")

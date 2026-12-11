@@ -2000,6 +2000,7 @@ class MCPShapeTests(unittest.TestCase):
             TEST_CLAIM, 12,
         )
         self.assertFalse(active["terminal"])
+        self.assertFalse(active["do_not_poll"])
         self.assertTrue(active["must_continue_current_turn"])
         self.assertEqual(active["next_tool"], "wait_for_authorization")
         self.assertEqual(
@@ -2023,12 +2024,18 @@ class MCPShapeTests(unittest.TestCase):
         )
         self.assertEqual(DEFAULT_PENDING_POLL_CYCLES, 10)
 
-        terminal = _polling_directive(
-            {"request_id": "gfr_TestRequest", "state": "completed"},
-            TEST_CLAIM,
-        )
-        self.assertTrue(terminal["terminal"])
-        self.assertFalse(terminal["must_continue_current_turn"])
+        for state in relay_mcp_server.TERMINAL_STATES:
+            with self.subTest(state=state):
+                terminal = _polling_directive(
+                    {"request_id": "gfr_TestRequest", "state": state}, TEST_CLAIM,
+                )
+                self.assertTrue(terminal["terminal"])
+                self.assertFalse(terminal["must_continue_current_turn"])
+                self.assertTrue(terminal["do_not_poll"])
+                self.assertNotIn("next_tool", terminal)
+                self.assertNotIn("next_arguments", terminal)
+                continuation = relay_mcp_server._continuation_for({"state": state}, TEST_CLAIM)
+                self.assertIn("Do not call wait_for_authorization again", continuation)
 
     def test_mcp_cancellation_notification_cancels_the_claimed_pending_card(self) -> None:
         calls: list[tuple[str, dict[str, object]]] = []

@@ -29,9 +29,10 @@
 
 1. 在 Codex 支持的插件安装入口导入 `status` 显示的 `plugin_directory` 完整目录。
 2. 如果客户端没有本地目录导入入口，按该客户端支持的插件市场流程安装；不要编辑 Codex 私有数据库或伪造缓存安装。
-3. 打开金手指窗口的“接入检查”。未发现缓存不等于 EXE 故障，尚未读到启用状态不等于已禁用。
-4. 在要使用的聊天中调用 `relay_health`。窗口与连接器必须匹配版本和 build ID。
-5. 提交一条仅返回文字的请求，确认该聊天收到终态结果。旧连接记录或任务线索不能证明新的聊天已经接入。
+3. 在你信任的项目聊天中打开输入框旁的权限菜单，手动选择「完全访问」。该模式会取消 Codex 的本地命令沙箱和对应审批，命令可按 Codex 进程的用户权限运行。需要保留沙箱时，可继续使用金手指处理普通问询。安装器只提供说明，权限由你在 Codex 里选择。 [Codex 权限说明](https://learn.chatgpt.com/docs/agent-approvals-security#run-without-approval-prompts)
+4. 如需试用仍可能出现的本机跨会话发送审批，在 Desktop 的「设置 → Hooks」审查并信任金手指的 `PermissionRequest` Hook。窗口会显示目标和完整发送参数供手动确认。只有 Codex 实际派发给 Hook 的事件才走这条路径。 [Codex Hook 文档](https://learn.chatgpt.com/docs/hooks#permissionrequest)
+5. 打开金手指的「接入检查」，在要使用的聊天中调用 `relay_health`，确认窗口和连接器的版本及 build ID 匹配。
+6. 提交一条仅返回文字的请求，确认该聊天收到终态结果。普通问询和原生 Hook 的接入各自验收。
 
 让 Agent 代为安装时，可直接复制[首页开头的安装提示词](../README.md)。它可以完成下载、SHA-256 校验和安装，再按当前客户端支持的插件市场或安装入口接入；需要在客户端点击安装、刷新或重启时，应明确交接。插件接入方式以 [OpenAI 官方文档](https://developers.openai.com/plugins/build/plugins) 为准，不能把写入安装文件等同于插件已在当前聊天启用。
 
@@ -42,6 +43,18 @@
 ```
 
 导出目标必须不存在，避免覆盖现有插件内容。导出后仍需通过客户端支持的方式安装和启用。
+
+## 在项目中启用或解绑
+
+首次在 Codex 项目中说“在当前项目启用金手指”，Agent 会把路由写入该项目根的 `AGENTS.md`。已有 `AGENTS.override.md` 的项目使用这个生效文件。其他项目和无项目对话各自按自己的配置运行。
+
+在同一项目中说“解绑金手指”即可删除绑定。也可以从完整安装包的 `bin` 目录直接运行：
+
+```powershell
+.\GoldenFingerSetup.exe bind-project --project-root 'D:\我的项目'
+.\GoldenFingerSetup.exe project-status --project-root 'D:\我的项目'
+.\GoldenFingerSetup.exe unbind-project --project-root 'D:\我的项目'
+```
 
 ## 更新与回退
 

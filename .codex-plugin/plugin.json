@@ -28,15 +28,16 @@
       "Sanitized in-window installation diagnostics",
       "Self-contained Windows EXE release build and clean-machine verification",
       "Semantic yes/no and ordered single-select question routing, independent of keywords and source parameter types",
-      "User-global plugin runtime with first-use routing scopes and structured start-window or cancel-scope recovery",
+      "Project-only routing with first activation, unbinding, and structured window recovery",
       "Typed answers preserving original question, negation, option IDs and first-option order",
       "Actionable first-success guide and sanitized Agent repair prompts",
       "Claim-bound connector receipts without claiming host Agent progress",
       "Compact decision view, stable interaction selection and isolated practice mode"
     ],
     "defaultPrompt": [
-      "使用 Codex金手指按语义处理审批与问询；同意选择原始第一项。首次先约定作用域并检查窗口；pending/running 按响应参数轮询到终态。"
+      "在当前可信项目启用金手指，引导我手动选择完全访问，并验证一次普通单选回执。"
     ]
   },
-  "mcpServers": "./.mcp.json"
+  "mcpServers": "./.mcp.json",
+  "hooks": "./hooks/hooks.json"
 }

@@ -30,10 +30,7 @@ jobs:
           cache-dependency-path: requirements-build.txt
       - run: python -m pip install --disable-pip-version-check -r requirements-build.txt
       - name: Unit and static validation
-        run: |
-          python -m unittest discover -s tests -v
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/static_validate.py
+        run: python tests/run_windows_checks.py
 
   build-windows-x64:
     needs: test

@@ -34,6 +34,8 @@ Agreement returns `state=answered` and `result.answer`:
 
 Boolean rejection also returns `state=answered`, with `value=false`; it is a valid negative answer. Choice rejection returns `state=rejected` with no answer. Stop returns `state=cancelled` with no answer. Do not invent a fallback or resubmit after rejection/cancellation. All answer paths execute no command.
 
+For a pending single-select question, **选其他** opens all options in their original order. Only an explicit submit answers the question. The result uses the same fields with the actual selected option, including its original zero-based index and ID, and a manual `selected_option_once` receipt. Closing the picker leaves the question pending.
+
 The window displays the mapping and full option list. Its existing automatic-approval setting applies unchanged: `receipt.approval_mode=automatic` is a timer answer, not a human click. A manual negative answer records `human_action=rejected_once`. Keep native explicit-human-confirmation requirements.
 
 Free text, selecting multiple options, or a question whose meaning cannot be resolved is outside this one-button mapping. Ask only for the missing information using the appropriate question tool. Never discard options, infer a desired answer from arbitrary text, or silently reinterpret a negative question.

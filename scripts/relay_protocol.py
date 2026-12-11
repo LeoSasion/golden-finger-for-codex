@@ -804,7 +804,7 @@ def normalize_request(kind: Any, payload: Any) -> dict[str, Any]:
         "source_task",
     }
     kind_fields = (
-        {"approved_reply"}
+        {"approved_reply", "manual_only"}
         if kind == "consent"
         else {"decision_type", "question_id", "options", "true_label", "false_label"}
         if kind == "decision"
@@ -864,6 +864,10 @@ def normalize_request(kind: Any, payload: Any) -> dict[str, Any]:
     }
 
     if kind == "consent":
+        if "manual_only" in payload:
+            if type(payload["manual_only"]) is not bool:
+                raise RelayError("invalid_request", "manual_only must be a boolean.")
+            frozen["manual_only"] = payload["manual_only"]
         frozen["approved_reply"] = _bounded_text(
             payload.get("approved_reply", "同意"),
             "approved_reply",

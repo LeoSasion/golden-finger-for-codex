@@ -306,6 +306,10 @@ def main():
                                       "option_id": "first", "label": "Keep existing"}),
             ({"decision_type": "single_select", "options": [
                 {"id": "first", "label": "Keep existing"}, {"id": "second", "label": "Change"}]},
+             "select_second", "answered", {"type": "single_select", "selected_index": 1,
+                                            "option_id": "second", "label": "Change"}),
+            ({"decision_type": "single_select", "options": [
+                {"id": "first", "label": "Keep existing"}, {"id": "second", "label": "Change"}]},
              "reject", "rejected", None),
             ({"decision_type": "boolean"}, "stop", "cancelled", None),
         ]
@@ -319,20 +323,33 @@ def main():
             request_id = pending_decision["request"]["request_id"]
             # The harness decides only its own synthetic, side-effect-free test
             # question in its isolated store. No user approval is simulated.
-            {"approve": store.approve_from_gui, "reject": store.reject_from_gui,
-             "stop": store.cancel_from_gui}[action](request_id)
+            if action == "select_second":
+                store.select_option_from_gui(request_id, "second")
+            else:
+                {"approve": store.approve_from_gui, "reject": store.reject_from_gui,
+                 "stop": store.cancel_from_gui}[action](request_id)
             send({"jsonrpc": "2.0", "id": rpc_id + 1, "method": "tools/call",
                   "params": {"name": "wait_for_authorization",
                              "arguments": pending_decision["polling"]["next_arguments"]}})
             final_decision = structured(receive(rpc_id + 1))
             require(final_decision["request"]["state"] == terminal, "Decision state changed in MCP transport")
             require(final_decision["request"]["result"].get("answer") == expected_answer, "Decision answer lost meaning or option order")
-            require(final_decision["polling"]["terminal"] is True, "Decision answer was not treated as terminal")
+            if action == "select_second":
+                receipt = final_decision["request"]["receipt"]
+                require(receipt.get("approval_mode") == "manual" and receipt.get("human_action") == "selected_option_once",
+                        "Second option did not retain the manual selection receipt")
+            polling = final_decision["polling"]
+            require(polling.get("terminal") is True and polling.get("do_not_poll") is True,
+                    "Terminal response did not explicitly stop polling")
+            require(polling.get("must_continue_current_turn") is False and
+                    "next_tool" not in polling and "next_arguments" not in polling,
+                    "Terminal response offered another poll")
             require(final_decision["request"].get("delivery", {}).get("status") == "connector_received", "EXE did not acknowledge its exact terminal result")
             require(store.status(request_id, pending_decision["claim_token"])["delivery"]["status"] == "connector_received", "Broker lacks the connector receipt")
             require(store.detail_for_gui(request_id).get("process") is None, "Question unexpectedly spawned a process")
             report["synthetic_question_answers"] += 1
-        report["checks"].append("semantic_boolean_false_first_option_reject_stop_roundtrip")
+        report["checks"].append("semantic_boolean_false_first_and_second_option_reject_stop_roundtrip")
+        report["checks"].append("terminal_receipt_has_no_followup_poll")
         report["checks"].append("authenticated_connector_receipt_for_exact_terminal_result")
         first_wait_args = {**decision_base, "decision_type": "boolean", "wait_seconds": 30,
                            "idempotency_key": "release-initial-wait-receipt"}

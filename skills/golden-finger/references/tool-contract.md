@@ -16,7 +16,7 @@ When Codex supplies a valid host thread ID in MCP `_meta` or the connector's hos
 
 Every request additionally carries required human-readable `source_label`, `source_project`, and `source_task` fields. The Broker freezes and displays them with a short connector fingerprint derived from `client_instance_id`. All four values are correlation aids only; the per-request claim remains the isolation mechanism.
 
-Routing scope is not a protocol field. `once`, `task`, `project`, or `global` is a Codex instruction-layer preference and must never be added to the frozen request, request hash, claim token, or approval receipt.
+The Codex project binding lives in project instructions. It must never be added to the frozen request, request hash, claim token, or approval receipt.
 
 ## relay_health
 
@@ -40,6 +40,8 @@ Collects one ordinary semantic yes/no or ordered single-select answer. The model
 
 Agreement returns `state=answered` and typed `result.answer`: boolean `value=true`, or the original first option's ID, label and zero-based `selected_index=0`. Recommendation metadata never reorders choices. Boolean rejection is `answered` with `value=false`; single-select rejection has no selected answer. Stop cancels without answering. No path executes a program or replaces native Codex permissions. Frozen question, labels and option order participate in the request hash and idempotency check.
 
+Submitting through the GUI option picker also returns `state=answered`, with the explicitly selected option's original ID, label and index. It records `approval_mode=manual` and `human_action=selected_option_once`. No MCP tool can select an option on the user's behalf.
+
 The existing window timer is unchanged and applies to these cards; an automatic answer is disclosed in `receipt.approval_mode` and is not a human click. Already displayed host cards are not intercepted. Free text and multi-select require the appropriate ordinary host question flow.
 
 ## request_command_execution
@@ -60,6 +62,8 @@ The broker resolves and fingerprints the executable plus directly named supporte
 Approved commands retain `state=running` while `execution_phase` distinguishes `queued`, `starting`, `running`, and `terminating`. At most four commands execute at once; commands in the same resolved Git repository run serially. Outside Git, the resolved working directory is the queue key. Caller-supplied project labels do not control execution isolation. The execution timeout begins at process startup, excluding queue time.
 
 ## wait_for_authorization
+
+Only call this tool while the prior `request.state` is `pending` or `running`. Terminal results retain the `polling` object for compatibility and set `terminal=true`, `must_continue_current_turn=false`, and `do_not_poll=true`. They have no `next_tool` or `next_arguments`. Stop polling and use the terminal result. A later invalid wait does not revoke an answer already received.
 
 Reads or waits for the state of an existing request. It cannot approve a request.
 

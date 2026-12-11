@@ -1,4 +1,4 @@
-"""Explicit local install, upgrade, rollback and export; never changes Codex data.
+"""Manage local releases and explicitly bind Golden Finger to a Codex project.
 
 Run from source with Python or use bin/GoldenFingerSetup.exe in a complete release.
 Only a trusted, complete release directory or ZIP is accepted. Verification checks
@@ -25,6 +25,7 @@ import uuid
 import zipfile
 
 sys.dont_write_bytecode = True
+from project_scope import edit_project_scope
 from release_metadata import sha256_file, read_protocol_version
 from verify_windows_release import checked_relative_path, is_link, verify_package
 
@@ -506,6 +507,7 @@ def status(root: Path) -> dict[str, object]:
             "Launch stable_broker_launcher; it resolves active.json and verifies the complete active package. Do not copy an EXE alone.",
             "Use Codex's supported local plugin import/installation UI with plugin_directory. If unavailable, keep the exported directory and follow the supported marketplace workflow; do not edit private databases.",
             "Enable the imported plugin and reload its MCP connection. Confirm the window's diagnostic build ID matches the connector.",
+            "For a trusted project, choose Full Access (完全访问) yourself in the Codex chat permissions menu. This removes the local command sandbox. Review the PermissionRequest hook in Codex Settings > Hooks for supported remaining approval cards.",
             "Rollback only changes the local active pointer. Repeat the manual Codex import/reconnection step after any version switch.",
         ],
     }
@@ -671,13 +673,22 @@ def main() -> int:
     export_parser = commands.add_parser("export", help="Export the complete active plugin for manual import.")
     export_parser.add_argument("destination", type=Path)
     export_parser.add_argument("--root", type=Path, default=default_root())
+    for name, help_text in (
+        ("bind-project", "Enable Golden Finger routing in one Codex project."),
+        ("unbind-project", "Remove Golden Finger routing from one Codex project."),
+        ("project-status", "Read Golden Finger routing status for one Codex project."),
+    ):
+        scope_parser = commands.add_parser(name, help=help_text)
+        scope_parser.add_argument("--project-root", type=Path, required=True)
     args = parser.parse_args()
     try:
         if getattr(sys, "frozen", False):
             verify_package(Path(sys.executable).resolve().parents[1])
         if args.command in {"launch", "connector"}:
             return launch_active(args.root, connector=args.command == "connector")
-        if args.command == "install":
+        if args.command in {"bind-project", "unbind-project", "project-status"}:
+            result = edit_project_scope(args.project_root, args.command)
+        elif args.command == "install":
             result = install(args.source, args.root, expected_sha256=args.sha256)
         elif args.command == "rollback":
             result = rollback(args.root)

@@ -95,7 +95,7 @@ class DiagnosticsTests(unittest.TestCase):
                 window.stop_selected()
                 terminate.assert_called_once_with("test-running")
 
-    def test_preserved_selection_still_notifies_each_new_request_once(self):
+    def test_preserved_selection_updates_queue_without_repeating_attention(self):
         with contracts.AppearanceTests.hidden_relay() as window, patch.object(
             window, "_process_auto_approval", return_value=False
         ), patch.object(window, "_notify_new_request") as notify:
@@ -107,6 +107,7 @@ class DiagnosticsTests(unittest.TestCase):
             }, contracts.CLIENT_A)[0]
             window.refresh()
             self.assertEqual(window.current_request_id, first["request_id"])
+            notify.assert_called_once()
             notify.reset_mock()
             window.store.submit("consent", {
                 "exact_action": "Second text-only fixture", "target": "test",
@@ -115,9 +116,9 @@ class DiagnosticsTests(unittest.TestCase):
             }, contracts.CLIENT_A)
             window.refresh()
             self.assertEqual(window.current_request_id, first["request_id"])
-            notify.assert_called_once()
+            self.assertIn("2", window.queue_button.cget("text"))
             window.refresh()
-            notify.assert_called_once()
+            notify.assert_not_called()
 
 
 if __name__ == "__main__":

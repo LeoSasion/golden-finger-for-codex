@@ -1,7 +1,7 @@
 interface:
   display_name: "Codex金手指"
   short_description: "人机授权中继：Yes工程师的语义确认、原始首项选择与精确命令授权"
-  default_prompt: "使用 $golden-finger 按完整语义处理审批或问询，有选项时同意选择原始第一项；首次采用先约定使用作用域并检查窗口；pending/running 按响应参数轮询到终态。"
+  default_prompt: "用 $golden-finger 绑定当前 Codex 项目，引导我在可信项目手动选择完全访问，接入普通单选和受支持的审批事件。pending/running 按回执等待。"
 
 policy:
   allow_implicit_invocation: true

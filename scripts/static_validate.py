@@ -83,10 +83,10 @@ def validate_skill_metadata() -> None:
     )
     require("same-turn polling until terminal" in description, "Skill polling trigger is missing")
     require(
-        "agree a routing scope" in description
-        and "scope never authorizes actions" in description
-        and "cancel the scope" in description,
-        "Skill first-use scope and recovery trigger is incomplete",
+        "explicitly selected Codex project" in description
+        and "Does not authorize actions" in description
+        and "unbind the project" in description,
+        "Skill project binding and recovery trigger is incomplete",
     )
     require(
         "codex app-server generate-json-schema --out protocol" in source,
@@ -111,7 +111,7 @@ def validate_skill_metadata() -> None:
     )
     require('display_name: "Codex金手指"' in openai_yaml, "Skill display name drifted")
     require("Yes工程师" in openai_yaml, "Skill search phrase is missing")
-    require("首次采用先约定使用作用域" in openai_yaml, "Skill scope prompt is missing")
+    require("绑定当前 Codex 项目" in openai_yaml, "Skill project scope prompt is missing")
     require("pending/running" in openai_yaml, "Skill default prompt lacks active polling")
     require(
         "allow_implicit_invocation: true" in openai_yaml,
@@ -270,7 +270,7 @@ def validate_python_sources() -> None:
         "responsive_window_layout",
         "relay_connection_summary",
         "empty_state_copy",
-        'columnspan=int(layout["detail_columnspan"])',
+        'columnspan=2 if self._compact_layout else int(layout["detail_columnspan"])',
         "RESPONSIVE_LAYOUT_DEBOUNCE_MS = 80",
         "GUI_TERMINAL_HISTORY_LIMIT = 200",
         "def gui_snapshot(",
@@ -651,13 +651,11 @@ def validate_python_sources() -> None:
         / "scope-lifecycle.md"
     )
     for scope_marker in (
-        "once",
-        "task",
-        "project",
-        "global",
+        "bind-project",
+        "unbind-project",
+        "project-status",
         "golden-finger-scope:start",
         "AGENTS.override.md",
-        "personal/global Codex plugin environment",
         "scope_recovery.must_ask_user=true",
         "cannot resume an old in-memory request",
     ):

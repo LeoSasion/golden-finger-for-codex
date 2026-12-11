@@ -16,9 +16,54 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import install_release as installer
+from project_scope import START, edit_project_scope
 from release_metadata import VERSION, sha256_file
 from verify_windows_release import verify_package
 from test_release_workflow import fixture_package
+
+
+class ProjectScopeTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="golden-finger-project-")
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def test_bind_roundtrip_preserves_project_content_and_newlines(self):
+        instructions = self.root / "AGENTS.md"
+        original = "# 项目维护规则\r\n".encode("utf-8-sig")
+        instructions.write_bytes(original)
+        self.assertFalse(edit_project_scope(self.root, "project-status")["bound"])
+        self.assertTrue(edit_project_scope(self.root, "bind-project")["bound"])
+        result = instructions.read_bytes()
+        self.assertTrue(result.startswith(original))
+        self.assertIn(b"request_decision", result)
+        self.assertIn(b"request_consent", result)
+        self.assertNotIn(b"\n", result.replace(b"\r\n", b""))
+        self.assertEqual(edit_project_scope(self.root, "bind-project")["changed"], [])
+        self.assertFalse(edit_project_scope(self.root, "unbind-project")["bound"])
+        self.assertEqual(instructions.read_bytes(), original)
+
+    def test_override_controls_status_and_unbinding_removes_both_markers(self):
+        instructions = self.root / "AGENTS.md"
+        override = self.root / "AGENTS.override.md"
+        edit_project_scope(self.root, "bind-project")
+        override.write_bytes(b"# Override\n")
+        self.assertFalse(edit_project_scope(self.root, "project-status")["bound"])
+        result = edit_project_scope(self.root, "bind-project")
+        self.assertEqual(Path(result["instructions"]), override.resolve())
+        self.assertEqual(len(edit_project_scope(self.root, "unbind-project")["changed"]), 2)
+        self.assertEqual(override.read_bytes(), b"# Override\n")
+        self.assertNotIn(START, instructions.read_text(encoding="utf-8"))
+
+    def test_global_path_and_malformed_project_markers_are_refused(self):
+        with patch.dict(os.environ, {"CODEX_HOME": str(self.root)}):
+            with self.assertRaises(ValueError):
+                edit_project_scope(self.root, "bind-project")
+        instructions = self.root / "AGENTS.md"
+        instructions.write_text(START, encoding="utf-8")
+        with self.assertRaises(ValueError):
+            edit_project_scope(self.root, "unbind-project")
+        self.assertEqual(instructions.read_text(encoding="utf-8"), START)
 
 
 class RecoveryEnhancementTests(unittest.TestCase):
@@ -190,6 +235,32 @@ class RecoveryEnhancementTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("GOLDEN_FINGER_RELEASE_PACKAGE"), "Set GOLDEN_FINGER_RELEASE_PACKAGE for isolated packaged-CLI smoke.")
 class PackagedRecoverySmokeTests(unittest.TestCase):
+    def test_packaged_binding_and_unbinding_are_project_local(self):
+        source = Path(os.environ["GOLDEN_FINGER_RELEASE_PACKAGE"]).resolve()
+        setup = source / "bin" / "GoldenFingerSetup.exe"
+        with tempfile.TemporaryDirectory(prefix="golden-finger-project-smoke-") as temporary:
+            workspace = Path(temporary)
+            project = workspace / "项目一"
+            other_project = workspace / "项目二"
+            for directory in (project, other_project):
+                directory.mkdir()
+                (directory / "AGENTS.md").write_bytes(b"# Existing project instructions\r\n")
+
+            def run(command, directory):
+                result = subprocess.run([str(setup), command, "--project-root", str(directory)],
+                                        capture_output=True, text=True, encoding="utf-8", timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return json.loads(result.stdout)
+
+            original = (project / "AGENTS.md").read_bytes()
+            self.assertTrue(run("bind-project", project)["bound"])
+            self.assertTrue(run("project-status", project)["bound"])
+            self.assertFalse(run("project-status", other_project)["bound"])
+            self.assertEqual((other_project / "AGENTS.md").read_bytes(), original)
+            self.assertFalse(run("unbind-project", project)["bound"])
+            self.assertFalse(run("project-status", project)["bound"])
+            self.assertEqual((project / "AGENTS.md").read_bytes(), original)
+
     def test_packaged_recovery_survives_active_setup_and_pointer_damage(self):
         source = Path(os.environ["GOLDEN_FINGER_RELEASE_PACKAGE"]).resolve()
         verify_package(source)

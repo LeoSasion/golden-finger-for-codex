@@ -18,10 +18,15 @@ These checks are intentionally separated from Codex Desktop. Run them in a user-
 
 ## 1. Static and unit checks
 
-From the plugin root:
+Run the Windows checks from the plugin root:
 
-    python scripts\static_validate.py
-    python -m unittest discover -s tests -v
+```powershell
+python tests\run_windows_checks.py
+python scripts\build_windows_release.py
+python tests\run_windows_checks.py --package dist\golden-finger-0.5.2 --gui --codex
+```
+
+The first command is the quick source check. After building, the last command verifies the package, exercises its Setup and MCP executables, and tests reopening a temporary Golden Finger window with real Windows close and launch calls. The target discovery is limited to that temporary installation. It also installs the package through the official local marketplace CLI in a temporary Codex profile, runs the connector from the resulting plugin cache, and checks that it reports the exact package build and protocol. The App Server fixtures use a scripted local model. Pass a path after `--codex` to select a different executable. Install the optional `websockets` test dependency for `shared-native`. The runner exits nonzero if any selected check fails. Restarting your actual Desktop remains a separate interactive check.
 
 The unit suite does not launch Codex or any user-visible GUI. On Windows it creates hidden Tk controls for layout and native-button checks, plus bounded, harmless Python process trees and loopback servers to verify containment, cancellation, queueing, and termination. Tests own their temporary directories and process cleanup; they do not modify the user's Codex installation or plugin settings.
 
@@ -125,7 +130,7 @@ The unit suite additionally creates a temporary direct `.py` argument, verifies 
 
 Plugin installation, Codex restart, and live MCP integration are separate client-impacting actions. Do not perform them as part of the source/unit smoke tests. When explicitly authorized, install the protocol-7 client plugin and window runtime from the same exact build, start the window manually, call \`relay_health\`, then test \`request_consent\` before testing the fixed print command. Health must report matching connector/Broker versions and build IDs. For the pull-loop check, use one separately reviewed fixed command that remains running longer than the frozen per-call wait: Codex must follow each response's exact `polling.next_arguments`, including the same request ID and claim token, until the terminal result, without asking the user to send an extra completion message.
 
-For the lifecycle panel, first verify that any active Codex/ChatGPT task or pending/running relay request disables “安全重启 Codex”. Simulate unsupported schema, partial sources, a full 50-row non-pinned result, an unknown status, stale inventory, and a non-Codex named-pipe owner; each case must keep restart disabled. Only under a separately explicit live-restart authorization, let every task become idle and click once: the window must acquire its intake gate, refresh inventory, send normal close, refuse force termination on timeout, and wait for normal exit before launching. Use the registered Windows app entry for Store builds and the verified executable for standalone builds. Confirm that the new process owns a visible window before reporting success. The source/unit tests must mock or stop before the real close/relaunch step.
+For the lifecycle panel, first verify that any active Codex/ChatGPT task or pending/running relay request disables “安全重启 Codex”. Simulate an unavailable inventory method, unsupported schema, partial sources, a full 50-row non-pinned result, an unknown status, stale inventory, and a non-Codex named-pipe owner. Each case must keep restart disabled. Only under a separately explicit live-restart authorization, let every task become idle and click once. The window must acquire its intake gate, refresh inventory, and request normal closure. After normal exit, it uses the verified Windows registration for a Store build or opens the verified executable for a standalone build. It reports success after seeing a visible window of the same executable in a new process. The source/unit tests must mock or stop before the real close/relaunch step.
 
 ## 12. Self-contained and clean-machine release
 
@@ -162,3 +167,35 @@ Remove-Item Env:GOLDEN_FINGER_RELEASE_PACKAGE
 ```
 
 The repair fixture damages only its own active Setup copy and active pointer, then verifies independent repair and recovery. The connector fixture checks exact-build readiness, progress during a pending call, cancellation, protected receipt recovery, and read-only preflight. Source unit tests cover bounded output paging, encodings, startup races and concurrent waits. Long-running soak tests remain deferred; these checks do not substitute for real multi-client, clean-machine or GUI interaction acceptance.
+
+## 15. Codex question routing and native card roundtrips
+
+Run the fixture with the installed Windows Codex CLI and a Python interpreter with Tk. The `relay` case needs a working current-user Windows DPAPI context. The test uses a temporary Codex profile, a loopback Responses API fixture with fixed model outputs, a test-owned Golden Finger window, and scripted button invocations. It does not use a live model or connect to the Desktop app's active conversations.
+
+```powershell
+python tests/verify_codex_question_routing.py --codex $CodexExe --case relay
+python tests/verify_codex_question_routing.py --codex $CodexExe --case native
+python tests/verify_codex_question_routing.py --codex $CodexExe --case async
+```
+
+The optional `shared-native` case also requires `websockets` in the test Python environment. Run it with an installed CLI build that supports `app-server --listen` and capability-token authentication.
+
+```powershell
+python -m pip install 'websockets==16.0'
+python tests/verify_codex_question_routing.py --codex $CodexExe --case shared-native
+```
+
+- `relay` checks the actual MCP tool and terminal receipt through the new Codex binary, without emitting a native card. The same turn sees the choice made in the picker.
+- `native` waits for the blocking App Server question, displays its choices in the relay fixture, and returns the answer on the same connection and request ID. It checks `serverRequest/resolved` and the answer received in the same turn.
+- `permission` approves consent in the test-only Golden Finger window, then observes the owning App Server request approval for a temporary PowerShell write. The fixture client first declines and checks that the file stays absent. A second turn approves and checks the file contents. This runs with a scripted model and a separate test profile.
+- `project-scope` compares the instructions received by the scripted model in three new conversations: the bound project, another project, and the original project after unbinding.
+- `shared-native` runs a single App Server with a temporary authenticated loopback WebSocket listener. The second client connects after the first receives the blocking question, resumes the same live thread, verifies the replayed request ID and content, and responds with the option selected in Golden Finger. The first client must receive `serverRequest/resolved` for that original request, and the same turn must complete after consuming the exact answer. This case passed on Windows with `codex-cli 0.169.0-alpha.11.1`; it exercises two App Server clients with a fixture model.
+- `async` waits for the App Server's asynchronous question event. Its answer goes to the same conversation as user input after the original turn completes. This checks delivery to an owning App Server client, not insertion into an existing Desktop card or the Desktop UI's dismissal behavior.
+
+The native tests describe the supported client protocol and do not install a production bridge. See [Codex App Server approvals](https://learn.chatgpt.com/docs/app-server#approvals) and the [upstream blocking question test](https://github.com/openai/codex/blob/main/codex-rs/app-server/tests/suite/v2/request_user_input.rs).
+
+For a test against an already-open Desktop conversation, first establish a supported connection to the App Server that owns the live turn. An independent `codex app-server` process or a read of the thread's saved history is insufficient. With the Desktop-bundled CLI, `codex app-server daemon version` or `codex app-server proxy` can check the default shared socket without starting a daemon. A failed probe, or a reachable socket with unverified ownership of the target turn, leaves the Desktop acceptance test blocked.
+
+Desktop's [documented SSH connection](https://learn.chatgpt.com/docs/remote-connections#connect-to-an-ssh-host) is a candidate for the real Desktop test. Confirm both clients connect to the same host and live thread before running it. Local Golden Finger relay use and the isolated `shared-native` test require no SSH.
+
+To pass Desktop acceptance, the integration must receive the original pending question from that host, present the original ordered choices, accept an explicit selection in Golden Finger, and observe the result in the original Desktop conversation. For a blocking question, check the original request ID, `serverRequest/resolved`, and the exact answer consumed by the original turn. For an async question, require the host's supported answer path and check that the answer appears in the original conversation. Merely sending a follow-up message does not verify that the native card was answered.

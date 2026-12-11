@@ -1,0 +1,19 @@
+{
+  "description": "Golden Finger manual approval for the reviewed Windows query and supported local Codex messages",
+  "hooks": {
+    "PermissionRequest": [
+      {
+        "matcher": "^(Bash|exec_command|mcp__codex_app__send_message_to_thread)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$PLUGIN_ROOT/scripts/relay_mcp_server.py\" --permission-request-hook",
+            "commandWindows": "python \"%PLUGIN_ROOT%\\scripts\\relay_mcp_server.py\" --permission-request-hook",
+            "timeout": 105,
+            "statusMessage": "Checking Golden Finger for this approval"
+          }
+        ]
+      }
+    ]
+  }
+}

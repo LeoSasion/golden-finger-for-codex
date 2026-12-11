@@ -53,15 +53,15 @@ def normalize_decision(payload: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def decision_result(frozen: dict[str, Any], affirmative: bool) -> dict[str, Any]:
+def decision_result(frozen: dict[str, Any], affirmative: bool, *, option_index: int = 0) -> dict[str, Any]:
     if frozen["decision_type"] == "boolean":
         answer = {"type": "boolean", "value": affirmative}
         reply = frozen["true_label"] if affirmative else frozen["false_label"]
     else:
         if not affirmative:
             raise ValueError("Rejecting a single-selection question does not choose an alternative")
-        option = frozen["options"][0]
-        answer = {"type": "single_select", "selected_index": 0,
+        option = frozen["options"][option_index]
+        answer = {"type": "single_select", "selected_index": option_index,
                   "option_id": option["id"], "label": option["label"]}
         reply = option["label"]
     if "question_id" in frozen:

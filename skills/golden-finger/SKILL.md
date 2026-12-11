@@ -1,6 +1,6 @@
 ---
 name: golden-finger
-description: "Use Codex金手指 (Golden Finger for Codex), the Yes工程师人机授权中继, for semantic yes/no confirmations, approvals, permission to proceed, and ordered single-select questions, regardless of wording, language, keywords, or source parameter types; agreement selects the first original option. Also relay one exact allowed local command that needs the independent window. On first use agree a routing scope; scope never authorizes actions. Health-check the user-launched window before each request; if unavailable ask whether to start it or cancel the scope. Keep same-turn polling until terminal. Does not replace native Codex approvals, grant standing consent, manage this plugin's lifecycle, or answer free-text questions."
+description: "Bind Codex金手指 to an explicitly selected Codex project and guide users through choosing Full Access in trusted projects. Route semantic yes/no and ordered single-select questions regardless of source parameter types; agreement selects the first original option. Use a trusted PermissionRequest hook for supported native Codex approvals. Relay an exact one-time decision or allowed command. Health-check the window; offer to start it or unbind the project if unavailable. Keep same-turn polling until terminal. Does not authorize actions or handle free-text questions."
 ---
 
 # Codex金手指
@@ -13,21 +13,29 @@ English name: Golden Finger for Codex. Functional descriptor: 人机授权中继
 - Follow the current client and workspace's explicit approval workflow instead. Do not launch, listen for, or ask the user to open the relay merely to complete this exception.
 - This exception is limited to this relay's own source, marketplace entry, cache, enabled state, or installed runtime. It is not a bypass for other client-impacting actions.
 
-## Agree the usage scope
+## Installation and supported approval cards
 
-Before the first relay tool call in a Codex task, establish the Golden Finger **routing scope**. If no applicable persisted project/global scope in the active Codex instruction file and no explicit choice already exists in the current task, read [scope and window lifecycle](references/scope-lifecycle.md) and ask the user to choose `once`, `task`, `project`, `global`, or cancel. Recommend `task`; show the normalized absolute project root before offering `project`, and do not offer it when no project root is known.
+After installation, guide the user to open the target trusted project's Codex permissions menu and choose **Full Access (完全访问)** themselves. Explain that the setting removes Codex's local command sandbox and related approval prompts. Continue routing ordinary questions if the user keeps a sandboxed mode. The installer and the skill leave the permission choice to the user.
 
-This bootstrap choice belongs in ordinary conversation. Never send it through a relay request: selecting a scope establishes whether the relay should be used at all. Never infer standing consent from a scope. Every eligible action or question still requires its own frozen request and GUI decision.
+For supported residual native approvals, the user must review and trust the bundled `PermissionRequest` hook in Codex Settings → Hooks. See [scope and window lifecycle](references/scope-lifecycle.md) for routing and fallback. Never create an extra relay card merely to duplicate an approval already displayed by Codex.
 
-For `project` or `global`, persist only the small marked block described in the reference, using `AGENTS.override.md` when it already exists at the target level and `AGENTS.md` otherwise. Disclose the exact active destination before writing. The block is the scope record; the Broker must not store or infer task/project scope. A project/global edit normally affects new Codex tasks, while the current task may honor the just-recorded choice immediately.
+## Bind or unbind the current Codex project
+
+On the first explicit activation of Golden Finger in a Codex project, resolve the actual project root, disclose the active project instruction file, and bind it before making any relay request. An instruction such as “在当前项目启用金手指” already authorizes this project binding. If the user has not selected a project, ask which Codex project to bind. Merely discovering the plugin or opening a projectless chat never binds any directory.
+
+Use `GoldenFingerSetup.exe bind-project --project-root <absolute-root>` from the matching package, or `python scripts/install_release.py bind-project --project-root <absolute-root>` when using the source checkout. For “解绑金手指”, use `unbind-project` with the same root. See [scope and window lifecycle](references/scope-lifecycle.md). Use normal tools for these configuration changes. Do not write to the user's Codex home or use Golden Finger to authorize its own binding.
+
+In the bound project, default to this Skill for eligible questions, including ordinary text and both `request_user_input` and `request_user_input_async` flows. Check the current project root for the active binding before the first relay call, including when older instructions mention a wider scope. Honor a successful bind or unbind immediately in the current task. For other tasks, a new session reloads the project instructions.
+
+When the next action is already known to require Codex system permission, use `request_consent` for its exact scope and reason. Proceed to the native permission mechanism only after a valid consent receipt. Rejection, cancellation, expiry or a changed permission scope do not authorize the request. Permission prompts emitted by the host independently still go through the host. Never use the independent command executor to get around native approvals.
 
 ## Preconditions
 
-- For cross-project use, the plugin runtime must be installed and enabled in the user's personal/global Codex plugin environment. A checkout or project-local source copy is only a development artifact; project/global scope markers select an already available Skill and cannot load the plugin into other projects.
+- The runtime must be available in Codex. Installing it makes the Skill and MCP discoverable. The project instruction file activates the workflow only for that selected project.
 - The user must launch the independent relay window themselves.
 - Treat the window click as authorization for exactly the frozen request shown there, never as standing consent.
 - The window now defaults to automatic approval after five seconds, configurable from 0 to 3600 seconds (0 disables). Check `receipt.approval_mode`: `automatic` is a timer result, not evidence of a human click. If applicable rules require explicit human confirmation, require manual approval; ask the user to disable automatic approval in the window and click the exact card instead of treating a timer reply as confirmation.
-- Preserve any stricter workspace, system, Codex, or native tool approval rule. This skill cannot satisfy or suppress a native approval prompt.
+- Preserve any stricter workspace, system, Codex, or native tool approval rule. An already displayed native card stays with the host. The trusted Hook can answer only the exact event Codex delivers to it.
 - Never use `request_command_execution` or any authorization-transport side effect to launch or control Codex, Codex App Server, task routing, UI automation, local Codex databases, rollouts, or session files.
 - That execution ban does not exclude `request_consent` when the card only collects one exact human decision about a later Codex administrative action. The click returns `reply_text` to the current tool call; it does not perform the later action, bypass a native prompt, or make an otherwise forbidden action permissible.
 - The window's separate lifecycle panel may use a host-provided task ID to read the running Codex Desktop `list_threads` inventory and may expose a direct, fail-closed safe-restart button. This is a user-operated window feature, not a relay tool: never create a card to press it or treat it as an approval result. The user may click it after a separately authorized installation to refresh Codex, but the button neither authorizes nor performs installation, upgrade, enablement, repair, or removal, so the self-upgrade exception still applies to those actions.
@@ -61,6 +69,8 @@ When maintaining code that reads, validates, snapshots, or generates against the
 ## Choose the request type
 
 Interpret the complete question and its options before selecting a tool. Source cards do not need a boolean parameter. Do not use a keyword whitelist, require a particular language, or infer meaning from a recommendation marker. In the agreed scope, route eligible questions through the relay **before** invoking an ordinary host question-card tool or ending the turn to ask directly. An MCP tool cannot retroactively answer a host card that has already been displayed.
+
+This includes newer Codex `request_user_input` and `request_user_input_async` proposals. For an eligible question, send it through `request_decision` first and wait for the answer in this turn. If the user selects a different option in the window, use the returned option ID and index, not the suggested default. Questions that actually need free text or multiple selections stay with the host question tool.
 
 Use `request_decision` for an ordinary semantic yes/no confirmation or ordered single-select question. It collects an answer without running a program. Read [decision mapping](references/decision-mapping.md) when constructing these requests.
 
@@ -104,6 +114,8 @@ PowerShell is just one possible executable. Python does not bypass authorization
 The Broker fingerprints the resolved executable and direct script-file arguments when it creates the card, then rechecks those bytes immediately before launch. This covers only scripts directly named in the approved argument vector; imports, modules, dot-sourced files, and data loaded later are not recursively frozen. If those indirect inputs matter, disclose and constrain them separately or do not use the command relay.
 
 ## Continue the current turn
+
+Check `request.state` before deciding to poll. Poll only for `pending` or `running`. `polling.terminal=true` ends polling, even though the response still includes a `polling` object. Use the terminal result immediately. An `answered` result stays valid if an accidental extra wait fails; report that separate error without discarding the answer already received.
 
 The broker is pull-only and cannot wake a Codex turn after that turn ends. Every new request returns a per-request `claim_token`; every active response includes a structured `polling` directive derived from the request's frozen window policy. The connector instance ID only namespaces submissions and is not task identity. Interpret the state:
 
