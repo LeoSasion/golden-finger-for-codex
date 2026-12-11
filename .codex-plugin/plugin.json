@@ -1,6 +1,6 @@
 {
   "name": "golden-finger",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Golden Finger for Codex — semantic confirmations, ordered single-select answers, one-time consent and exact local command execution for the Yes工程师 workflow.",
   "author": {
     "name": "Golden Finger for Codex Project"

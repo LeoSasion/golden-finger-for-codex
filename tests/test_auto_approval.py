@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import json
+import math
 import os
 import tempfile
 import threading
@@ -21,6 +22,24 @@ from relay_protocol import RelayError
 
 
 class AutoApprovalTests(unittest.TestCase):
+    def test_countdown_at_float_rounding_boundaries(self):
+        # Crossing 128 seconds makes (start + 5) - start round either side of 5.
+        for start in (127.2, 127.3):
+            with self.subTest(start=start), contracts.AppearanceTests.hidden_relay() as window, patch(
+                "relay_broker.time.monotonic", return_value=start
+            ) as clock:
+                card = self.submit_consent(window)
+                window.refresh()
+                self.assertEqual(window.approve_button.cget("text"), "同意\n5 秒")
+                self.assertIn("最近 5 秒", window.auto_approve_status.cget("text"))
+                clock.return_value = math.nextafter(start + 5, -math.inf)
+                window.refresh()
+                self.assertEqual(window.store.detail_for_gui(card)["state"], "pending")
+                self.assertEqual(window.approve_button.cget("text"), "同意\n1 秒")
+                clock.return_value = start + 5
+                window.refresh()
+                self.assertEqual(window.store.detail_for_gui(card)["state"], "approved")
+
     def test_button_countdown_tracks_selected_card_and_clears_when_paused(self):
         with contracts.AppearanceTests.hidden_relay() as window, patch("relay_broker.save_ui_settings"):
             first = self.submit_consent(window, "countdown-first")

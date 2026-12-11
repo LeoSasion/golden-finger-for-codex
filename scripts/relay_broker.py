@@ -5164,6 +5164,10 @@ class RelayWindow(ExperienceUI):
         self.restart_button.configure(state=tk.NORMAL if enabled else tk.DISABLED)
         self._inventory_render_signature = render_signature
 
+    def _countdown_seconds(self, started: float, now: float) -> int:
+        # Count elapsed whole seconds so rounding cannot add a second at startup.
+        return max(1, self._auto_approve_wait_seconds - math.floor(now - started))
+
     def _process_auto_approval(self, rows: list[dict[str, Any]]) -> bool:
         """Give each pending card a full monotonic wait, independent of selection."""
 
@@ -5201,7 +5205,7 @@ class RelayWindow(ExperienceUI):
             if request_id not in pending_ids:
                 continue
             started = self._auto_approve_started_at.setdefault(request_id, now)
-            if now - started < self._auto_approve_wait_seconds:
+            if now < started + self._auto_approve_wait_seconds:
                 continue
             try:
                 self.store.approve_from_gui(
@@ -5213,9 +5217,7 @@ class RelayWindow(ExperienceUI):
             self._auto_approve_started_at.pop(request_id, None)
             changed = True
         if self._auto_approve_started_at:
-            remaining = max(0, math.ceil(
-                min(self._auto_approve_started_at.values()) + self._auto_approve_wait_seconds - now
-            ))
+            remaining = self._countdown_seconds(min(self._auto_approve_started_at.values()), now)
             self.auto_approve_status.configure(text=(
                 f"自动审批：{len(self._auto_approve_started_at)} 项待处理，最近 {remaining} 秒后同意"
                 " · 命令到时执行"
@@ -5230,9 +5232,7 @@ class RelayWindow(ExperienceUI):
         """Show only this card's remaining wait, independently of detail caching."""
         started = self._auto_approve_started_at.get(request_id)
         if pending and started is not None and self._auto_approve_wait_seconds > 0:
-            remaining = max(1, math.ceil(
-                started + self._auto_approve_wait_seconds - time.monotonic()
-            ))
+            remaining = self._countdown_seconds(started, time.monotonic())
             text = f"同意\n{remaining} 秒"
         else:
             text = "同意\n本次"
