@@ -1,6 +1,6 @@
 {
   "name": "golden-finger",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "Golden Finger for Codex — semantic confirmations, ordered single-select answers, one-time consent and exact local command execution for the Yes工程师 workflow.",
   "author": {
     "name": "Golden Finger for Codex Project"
@@ -18,7 +18,7 @@
       "User-invoked no-console window launcher",
       "Non-click-through Codex-themed 60% acrylic window with fully opaque text",
       "Latest-request foreground and optional sound alerts",
-      "Responsive minimum-size layout with a fixed approval bar",
+      "Full and compact layouts with a split approval keypad and an expandable request queue",
       "Bounded short polling with a monotonic request deadline and an immediate in-window stop",
       "Per-request capability claiming across concurrent projects",
       "Human-readable project/task origin labels plus a non-secret connector fingerprint",

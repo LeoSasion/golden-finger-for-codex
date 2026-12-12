@@ -23,7 +23,7 @@ Run the Windows checks from the plugin root:
 ```powershell
 python tests\run_windows_checks.py
 python scripts\build_windows_release.py
-python tests\run_windows_checks.py --package dist\golden-finger-0.6.1 --gui --codex
+python tests\run_windows_checks.py --package dist\golden-finger-0.7.0 --gui --codex
 ```
 
 The first command is the quick source check. After building, the last command verifies the package, exercises its Setup and MCP executables, and tests reopening a temporary Golden Finger window with real Windows close and launch calls. The target discovery is limited to that temporary installation. It also installs the package through the official local marketplace CLI in a temporary Codex profile, runs the connector from the resulting plugin cache, and checks that it reports the exact package build and protocol. The App Server fixtures use a scripted local model. Pass a path after `--codex` to select a different executable. Install the optional `websockets` test dependency for `shared-native`. The runner exits nonzero if any selected check fails. Restarting your actual Desktop remains a separate interactive check.
@@ -84,8 +84,9 @@ The unit suite additionally creates a temporary direct `.py` argument, verifies 
 - In Codex Settings > Appearance, switch among Light, Dark, and System. The relay should follow within two seconds without restarting, including the current `[desktop].appearanceTheme` field, and should retain readable text, selection, focus, disabled, success, and danger states.
 - On a supported Windows version, verify a 60% acrylic background while all text remains 100% opaque, plus rounded top-level corners and a matching light/dark title bar. Treat the blur radius as system-controlled; the current `ACCENT_POLICY` path exposes tint alpha but no radius setting. On an unsupported system, verify the explicit opaque-background fallback with 100% opaque text.
 - Click every glass-background gap around the header, fixed policy label, cards, and optional detail overlay while interactive controls from another application are directly underneath. No click may reach the lower window; a glass-gap click may only focus the relay. Temporarily force hit-shield placement to fail in a review build and verify the client background becomes opaque instead of remaining click-through.
-- At first open, verify the two primary lanes are visible and the third detail layer is collapsed. The large circular “同意 / 本次” control must be centered, with a small neutral “停止” on its left and a small red “拒绝” on its right; all three circles must share a horizontal centerline. Empty, filtered-empty, and read-only task views must keep all three controls visible but disabled and clear the selected authorization request. Click “详细参数” on a request and verify a scrollable detail layer covers both lanes without changing the outer window width; Escape and “收起” must restore focus to the detail trigger.
-- Resize repeatedly between `980 × 720`, the comfortable `920 × 600` baseline, and the `640 × 600` Windows Snap minimum at 100%, 150%, and 200% display scaling. Below 820px the redundant wait-policy label should hide and the restart action should occupy its own row. The task list, authorization summary, three circular controls, and detail overlay must remain operable; no circular hit target may cross the window boundary. Repeat the glass-gap click-through check after each resize.
+- In the full view, verify the two primary lanes are visible and the third detail layer is collapsed. The large circular “同意 / 本次” control must be centered, with a small neutral “停止” on its left and a small red “拒绝” on its right; all three circles must share a horizontal centerline. Empty, filtered-empty, and read-only task views must keep all three controls visible but disabled and clear the selected authorization request. Click “详细参数” on a request and verify a scrollable detail layer covers both lanes without changing the outer window width; Escape and “收起” must restore focus to the detail trigger.
+- Press F2 to enter compact mode. On a pending single-choice card, verify that the gold approval key fills the right half of the keypad. Stop is above Reject on the left. The other-options button stays outside the key. Check the countdown, open and collapse the queue, then switch back with F2 and confirm the same request is selected.
+- In the full view, resize repeatedly between `980 × 720`, the comfortable `920 × 600` baseline, and the `640 × 600` Windows Snap minimum at 100%, 150%, and 200% display scaling. Below 820px the redundant wait-policy label should hide and the restart action should occupy its own row. The task list, authorization summary, three circular controls, and detail overlay must remain operable; no circular hit target may cross the window boundary. Repeat the glass-gap click-through check after each resize.
 - Verify the left list defaults to active items and can switch to all items. Codex tasks and relay requests must use distinct rows; task titles and paths are display-only, while a new pending relay request still becomes the selected row automatically.
 - Submit two fixed requests in sequence. The second request must move to the first row, become selected, scroll into view, restore a minimized relay window, and keep it topmost while it remains pending.
 - With another application focused, submit a new request and click “同意本次” once. The first complete press-and-release must activate the window and approve exactly once; repeat at different points in the 250 ms refresh interval to verify repainting cannot clear the pressed state. Keyboard focus should land on the non-actionable request list, so unrelated Enter or Space input cannot approve.
@@ -138,13 +139,13 @@ In a fresh Windows checkout or disposable VM, with Python available only for the
 
     python -m pip install -r requirements-build.txt
     python scripts\build_windows_release.py
-    python scripts\verify_windows_release.py dist\golden-finger-0.6.1
+    python scripts\verify_windows_release.py dist\golden-finger-0.7.0
 
 The verifier must recalculate every manifest hash, require the shared PyInstaller onedir layout and sibling `bin\golden-finger.runtime` directory, initialize `bin\golden-finger-mcp.exe`, and run `bin\GoldenFinger.exe --self-test-output ...` without opening the GUI. Broker and MCP must report the version from `release_metadata.VERSION` and the identical stamped `rel-…` build ID in self-contained mode; the Broker probe must successfully create a Windows Job Object. The package must also contain `bin\GoldenFingerSetup.exe`, complete original README assets, and installation instructions. Tests on Python 3.13 and 3.14 precede one canonical Python 3.13 build; tag publishing uses that same verified artifact.
 
 Copy the complete built package, including `bin\golden-finger.runtime`, to a clean Windows user account with no Python on PATH; copying either EXE by itself is unsupported. Launch `bin\GoldenFinger.exe` manually and verify the window appears. Point the package's `.mcp.json` at `bin\golden-finger-mcp.exe` through the separately authorized installation flow, restart/open a new Codex task as required, then repeat health and consent smoke checks. Confirm no build directory, source interpreter, developer checkout, or user-level Python dependency is required at runtime.
 
-The GitHub Actions `Windows release verification` workflow must pass from a clean checkout and upload `golden-finger-0.6.1-windows-x64.zip` and its `.sha256` file. Publishing that artifact, installing it, changing shortcuts, or replacing a running window must stay within the user's authorized scope.
+The GitHub Actions `Windows release verification` workflow must pass from a clean checkout and upload `golden-finger-0.7.0-windows-x64.zip` and its `.sha256` file. Publishing that artifact, installing it, changing shortcuts, or replacing a running window must stay within the user's authorized scope.
 
 ## 13. Automatic approval wait
 
@@ -160,7 +161,7 @@ The GitHub Actions `Windows release verification` workflow must pass from a clea
 After building, these checks use temporary installation roots, an isolated loopback Broker and current-user protected receipts. They never install into the user's existing root, modify Codex settings, authorize a real user action or execute a business command. The MCP check starts the real packaged connector twice to verify recovery across process restart and answers only synthetic, side-effect-free questions in its own isolated store.
 
 ```powershell
-$env:GOLDEN_FINGER_RELEASE_PACKAGE = (Resolve-Path dist/golden-finger-0.6.1).Path
+$env:GOLDEN_FINGER_RELEASE_PACKAGE = (Resolve-Path dist/golden-finger-0.7.0).Path
 python -m unittest discover -s tests -p test_release_enhancements.py -v
 python tests/verify_mcp_release.py --package "$env:GOLDEN_FINGER_RELEASE_PACKAGE"
 Remove-Item Env:GOLDEN_FINGER_RELEASE_PACKAGE

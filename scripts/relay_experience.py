@@ -11,15 +11,16 @@ CHAT_TEST_PROMPT = """请使用 Codex金手指完成一次无副作用的接入�
 若工具不可用或窗口版本不匹配，请明确指出需要修复哪一步，不要声称测试已通过。"""
 
 
-def question_presentation(frozen: dict[str, Any]) -> tuple[str, str, str]:
+def question_presentation(frozen: dict[str, Any], *, compact: bool = False) -> tuple[str, str, str]:
     """Keep the original question and first-option rule; promote its consequence."""
     kind = frozen.get("kind")
     if kind == "decision" and frozen.get("decision_type") == "boolean":
-        return ("回答问题", "同意后回答：" + frozen["true_label"],
-                "拒绝后回答：" + frozen["false_label"] + "；停止不作答")
+        suffix = "：" if compact else "后回答："
+        return ("回答问题", "同意" + suffix + frozen["true_label"],
+                "拒绝" + suffix + frozen["false_label"] + " · 停止不作答")
     if kind == "decision":
-        return ("选择方案", "同意后选择第 1 项：" + frozen["options"][0]["label"],
-                "保留原始顺序；拒绝与停止都不选择其他项")
+        return ("选择方案", "同意后选第 1 项 · " + frozen["options"][0]["label"],
+                "拒绝或停止都不会提交答案")
     if kind == "command":
         return "执行命令", "同意后执行这一条精确命令", "拒绝或停止：待批准的命令不会启动"
     return "确认本次动作", "同意后授权这一件事", "拒绝或停止：不授权本次动作"

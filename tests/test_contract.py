@@ -1438,6 +1438,10 @@ class AppearanceTests(unittest.TestCase):
 
     def test_decision_and_selection_tokens_meet_contrast_floors(self) -> None:
         for palette in THEME_PALETTES.values():
+            for background, text in ((palette.gold, palette.gold_ink), (palette.tint, palette.accent),
+                                     (palette.surface, palette.muted), (palette.surface, palette.danger_text),
+                                     (palette.window, palette.muted)):
+                self.assertGreaterEqual(contrast_ratio(background, text), 4.5)
             for background in (
                 palette.accent,
                 palette.accent_hover,

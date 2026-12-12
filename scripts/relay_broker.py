@@ -44,6 +44,7 @@ from relay_diagnostics import (
 )
 from relay_preferences import load_preferences, save_preferences, write_preference_text
 from relay_tray import TrayBridge
+from relay_theme import THEME_PALETTES, ThemePalette, compact_key_image, configure_styles, fit_fonts
 
 try:
     from PIL import Image, ImageDraw, ImageFilter, ImageTk
@@ -128,87 +129,6 @@ DEFAULT_AUTO_APPROVE_WAIT_SECONDS = 5
 MAX_AUTO_APPROVE_WAIT_SECONDS = 3_600
 
 
-@dataclass(frozen=True)
-class ThemePalette:
-    name: str
-    window: str
-    surface: str
-    surface_alt: str
-    text: str
-    muted: str
-    border: str
-    accent: str
-    accent_hover: str
-    accent_pressed: str
-    accent_text: str
-    selection: str
-    selection_text: str
-    code_background: str
-    success_text: str
-    danger_text: str
-    danger: str
-    danger_hover: str
-    danger_pressed: str
-    shadow: str
-    disabled_background: str
-    disabled_text: str
-    secondary_hover: str
-
-
-THEME_PALETTES = {
-    "light": ThemePalette(
-        name="light",
-        window="#F7F7F5",
-        surface="#FFFFFF",
-        surface_alt="#F0F1F2",
-        text="#0D0D0D",
-        muted="#62666D",
-        border="#D9DCE0",
-        accent="#006FD6",
-        accent_hover="#0062C0",
-        accent_pressed="#0056A8",
-        accent_text="#FFFFFF",
-        selection="#006FD6",
-        selection_text="#FFFFFF",
-        code_background="#F4F5F6",
-        success_text="#205C2F",
-        danger_text="#8F1D1D",
-        danger="#D92D20",
-        danger_hover="#C8271C",
-        danger_pressed="#B42318",
-        shadow="#C7CBD1",
-        disabled_background="#E5E7EA",
-        disabled_text="#8A8F96",
-        secondary_hover="#E6E8EB",
-    ),
-    "dark": ThemePalette(
-        name="dark",
-        window="#181818",
-        surface="#202020",
-        surface_alt="#2A2A2A",
-        text="#FFFFFF",
-        muted="#B3B3B3",
-        border="#3A3A3A",
-        accent="#339CFF",
-        accent_hover="#57ADFF",
-        accent_pressed="#2088ED",
-        accent_text="#0D0D0D",
-        selection="#1F6FA8",
-        selection_text="#FFFFFF",
-        code_background="#111111",
-        success_text="#A8E4B8",
-        danger_text="#FFB8B8",
-        danger="#C9343A",
-        danger_hover="#B82D33",
-        danger_pressed="#A5252B",
-        shadow="#0E0E0E",
-        disabled_background="#303030",
-        disabled_text="#777777",
-        secondary_hover="#343434",
-    ),
-}
-
-
 def antialiased_circle_coverage(distance: float, radius: float) -> float:
     """Return one-pixel edge coverage for a software-rasterized circle."""
 
@@ -240,45 +160,15 @@ def decision_button_layout(
 
     bounded_width = max(1, int(width))
     bounded_height = max(1, int(height))
-    # Reserve breathing room above the status rows. At the 600 px Snap floor
-    # the descriptive copy can leave this stage much shorter than its requested
-    # 250 px; height must therefore be a real constraint, not merely a hint.
+    # Reserve both secondary touch targets before growing the center button.
     usable_height = max(1, bounded_height - 16)
-    minimum_approve_size = min(138, usable_height)
-    raw_approve_size = max(
-        minimum_approve_size,
-        min(188, int(min(bounded_width * 0.58, usable_height))),
-    )
-    approve_size = max(
-        1,
-        min(186, usable_height, max(1, round(raw_approve_size / 6) * 6)),
-    )
-    auxiliary_floor = min(WINDOW_TOUCH_TARGET, usable_height)
-    auxiliary_size = max(
-        auxiliary_floor,
-        min(58, usable_height, round(approve_size * 0.31)),
-    )
-    auxiliary_size = max(
-        auxiliary_floor,
-        min(58, usable_height, round(auxiliary_size / 2) * 2),
-    )
-    gap = max(8, round(auxiliary_size * 0.14))
-    width_limited_approve = bounded_width - 2 * (auxiliary_size + gap)
-    if width_limited_approve >= minimum_approve_size:
-        approve_size = min(approve_size, width_limited_approve)
-        approve_size = max(
-            1,
-            min(usable_height, max(1, approve_size // 6 * 6)),
-        )
-        auxiliary_size = max(
-            auxiliary_floor,
-            min(58, usable_height, round(approve_size * 0.31)),
-        )
-        auxiliary_size = max(
-            auxiliary_floor,
-            min(58, usable_height, round(auxiliary_size / 2) * 2),
-        )
-        gap = max(8, round(auxiliary_size * 0.14))
+    gap = max(8, min(22, (bounded_width - 226) // 10))
+    side_limit = (bounded_width - 138) // 2 - gap
+    auxiliary_size = min(usable_height, max(WINDOW_TOUCH_TARGET, min(
+        70, side_limit, 2 * round(bounded_width / 10)
+    )))
+    available = bounded_width - 2 * (auxiliary_size + gap)
+    approve_size = max(1, min(186, usable_height, available) // 6 * 6)
 
     approve_x = max(0, (bounded_width - approve_size) // 2)
     approve_y = max(4, (bounded_height - approve_size) // 2)
@@ -302,8 +192,8 @@ def responsive_window_layout(width: int) -> dict[str, Any]:
     compact = bounded_width < WINDOW_COMPACT_BREAKPOINT
     return {
         "compact": compact,
-        "left_weight": 1 if compact else 4,
-        "decision_weight": 1 if compact else 3,
+        "left_weight": 1 if compact else 9,
+        "decision_weight": 1 if compact else 11,
         # At the 640 px Snap floor these two panes still leave 250 px inside
         # the decision card, enough for the three non-overlapping circles.
         "left_minsize": 298 if compact else 340,
@@ -415,8 +305,8 @@ def empty_state_copy(
     if not inventory_available and inventory_error_code == "awaiting_thread_metadata":
         return (
             "本地中继已就绪",
-            "等待任一 Codex 任务连接并提交授权请求",
-            "等待 Codex 连接",
+            "等待 Codex 发来请求",
+            "尚无待确认请求",
             "尚未观察到 Codex 任务。保持本窗口开启；收到请求时会自动提醒。",
         )
     return (
@@ -791,6 +681,30 @@ def native_toplevel_hwnd(root: tk.Misc) -> int | None:
         return None
 
 
+def native_window_top_limits(root: tk.Tk) -> tuple[int, int] | None:
+    """Keep the full frame inside the work area of the monitor holding its title bar."""
+    hwnd = native_toplevel_hwnd(root)
+    if not hwnd:
+        return None
+
+    class MonitorInfo(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("monitor", wintypes.RECT),
+                    ("work", wintypes.RECT), ("flags", wintypes.DWORD)]
+
+    user32 = ctypes.windll.user32
+    rect = wintypes.RECT()
+    if not user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+        return None
+    point = wintypes.POINT((rect.left + rect.right) // 2, rect.top + 12)
+    user32.MonitorFromPoint.argtypes = (wintypes.POINT, wintypes.DWORD)
+    user32.MonitorFromPoint.restype = wintypes.HMONITOR
+    monitor = user32.MonitorFromPoint(point, 2)  # MONITOR_DEFAULTTONEAREST
+    info = MonitorInfo(ctypes.sizeof(MonitorInfo))
+    if not monitor or not user32.GetMonitorInfoW(wintypes.HMONITOR(monitor), ctypes.byref(info)):
+        return None
+    return info.work.top, info.work.bottom - (rect.bottom - rect.top)
+
+
 def place_native_window_behind(front: tk.Misc, back: tk.Misc) -> bool:
     """Keep a pointer-catching companion directly behind the visible Tk window."""
 
@@ -924,7 +838,7 @@ else:
 
 
 class CircularButton(tk.Button):
-    """Native semantic button with software-antialiased circular artwork."""
+    """Native action button with a round face or a compact keycap."""
 
     def __init__(
         self,
@@ -960,6 +874,7 @@ class CircularButton(tk.Button):
         self._on_interaction = on_interaction
         self.variant = variant
         self._diameter = diameter
+        self._key_size: tuple[int, int] | None = None
         self._enabled = True
         self._hovered = False
         self._pressed = False
@@ -1021,13 +936,17 @@ class CircularButton(tk.Button):
             self._accelerate_native_invoke_drain()
         self._redraw()
 
-    def set_diameter(self, diameter: int) -> None:
-        bounded = max(42, int(diameter))
-        if bounded == self._diameter:
+    def set_shape(self, width: int, height: int | None = None) -> None:
+        key_size = (width, height) if height is not None else None
+        diameter = max(42, width)
+        if key_size == self._key_size and diameter == self._diameter:
             return
-        self._diameter = bounded
+        self._set_pressed(False)
+        self._hovered = False
+        self._key_size = key_size
+        self._diameter = diameter
         self._image_cache.clear()
-        self.configure(width=bounded, height=bounded)
+        self.configure(width=width if key_size else diameter, height=height or diameter)
         self._redraw()
 
     def set_text(self, text: str) -> None:
@@ -1035,7 +954,13 @@ class CircularButton(tk.Button):
             self.button_text = text
             self._redraw()
 
-    def _inside_circle(self, x: float, y: float) -> bool:
+    def _inside_button(self, x: float, y: float) -> bool:
+        if self._key_size:
+            w, h = self._key_size
+            radius = 10
+            dx = max(radius - x, x - (w - 1 - radius), 0)
+            dy = max(radius - y, y - (h - 1 - radius), 0)
+            return dx * dx + dy * dy <= radius * radius
         center = self._diameter / 2
         radius = max(1.0, center - max(5, round(self._diameter * 0.04)))
         return math.hypot(x - center, y - center) <= radius
@@ -1086,7 +1011,20 @@ class CircularButton(tk.Button):
                 fill=(*focus_rgb, 230),
             )
         drawing.ellipse(ellipse_box(radius), fill=(*outline_rgb, 255))
-        drawing.ellipse(ellipse_box(radius - 1.25), fill=(*fill_rgb, 255))
+        if self.variant == "primary" and self._enabled:
+            # A raised keycap. The text remains native for focus and accessibility.
+            depth = 1 if self._pressed else max(3, round(size * 0.028))
+            cap = ellipse_box(radius - 2, y_offset=-depth / 2)
+            drawing.ellipse(cap, fill=(*fill_rgb, 255), outline="#FFE69B", width=scale * 2)
+            mask = Image.new("L", canvas.size)
+            ImageDraw.Draw(mask).ellipse(ellipse_box(radius - 4, y_offset=-depth / 2), fill=255)
+            shine = Image.linear_gradient("L").resize(canvas.size)
+            top = _blend_rgb(fill_rgb, (255, 250, 213), 0.45)
+            face = Image.composite(Image.new("RGB", canvas.size, fill_rgb),
+                                   Image.new("RGB", canvas.size, top), shine)
+            canvas.paste(face, (0, 0), mask)
+        else:
+            drawing.ellipse(ellipse_box(radius - 1.25), fill=(*fill_rgb, 255))
         reduced = canvas.resize((size, size), Image.Resampling.LANCZOS)
         return ImageTk.PhotoImage(reduced, master=self)
 
@@ -1121,22 +1059,25 @@ class CircularButton(tk.Button):
             }.get(visual_state, palette.surface_alt)
         else:
             fill = {
-                "pressed": palette.accent_pressed,
-                "hover": palette.accent_hover,
-            }.get(visual_state, palette.accent)
+                "pressed": "#EFB338",
+                "hover": "#FFD671",
+            }.get(visual_state, palette.gold)
 
         background_rgb = _hex_rgb(self._parent_background)
         fill_rgb = _hex_rgb(fill)
         shadow_rgb = _hex_rgb(palette.shadow)
         focus_rgb = _hex_rgb(palette.text)
-        outline_source = (
-            palette.danger_hover
-            if self.variant == "danger"
-            else palette.border
-            if self.variant == "neutral"
-            else palette.accent_hover
-        )
-        outline_rgb = _blend_rgb(_hex_rgb(outline_source), focus_rgb, 0.18)
+        if visual_state == "disabled" or self.variant == "neutral":
+            outline_rgb = _hex_rgb(palette.border)
+        elif self.variant == "danger":
+            outline_rgb = _hex_rgb(palette.danger_hover)
+        else:
+            outline_rgb = _hex_rgb("#DA9A24")
+        if self._key_size:
+            image = compact_key_image(self, self._key_size, self.variant, visual_state,
+                                      fill, self._parent_background, palette, self._focused)
+            self._image_cache[cache_key] = image
+            return image
         margin = max(6, round(size * 0.045))
         radius = max(12.0, size / 2 - margin)
         center_x = size / 2
@@ -1241,10 +1182,13 @@ class CircularButton(tk.Button):
             if self.variant == "danger"
             else palette.text
             if self.variant == "neutral"
-            else palette.accent_text
+            else palette.gold_ink
         )
         self._button_image = self._render_button_image(visual_state)
-        font_size = max(9, round(size * (0.16 if small else 0.105)))
+        # Match the pixel-sized artwork even on high-DPI monitors.
+        font_size = -max(12 if small else 15, round(size * (0.20 if small else 0.144)))
+        if self._key_size:
+            font_size = -23 if small else (-30 if len(self.button_text) > 7 else -36)
         self.configure(
             image=self._button_image,
             text=self.button_text,
@@ -1536,7 +1480,7 @@ class CircularButton(tk.Button):
                 self._on_interaction()
 
     def _on_enter(self, event: tk.Event[Any]) -> None:
-        if self._enabled and self._inside_circle(event.x, event.y):
+        if self._enabled and self._inside_button(event.x, event.y):
             self._hovered = True
             self.configure(cursor="hand2")
             self._redraw()
@@ -1544,7 +1488,7 @@ class CircularButton(tk.Button):
     def _on_motion(self, event: tk.Event[Any]) -> None:
         if not self._enabled:
             return
-        hovered = self._inside_circle(event.x, event.y)
+        hovered = self._inside_button(event.x, event.y)
         if hovered == self._hovered:
             return
         self._hovered = hovered
@@ -1560,7 +1504,7 @@ class CircularButton(tk.Button):
         self._redraw()
 
     def _on_press(self, event: tk.Event[Any]) -> str | None:
-        if not self._enabled or not self._inside_circle(event.x, event.y):
+        if not self._enabled or not self._inside_button(event.x, event.y):
             return "break"
         self.focus_set()
         self._set_pressed(True)
@@ -1570,7 +1514,7 @@ class CircularButton(tk.Button):
     def _on_release(self, event: tk.Event[Any]) -> str | None:
         if not self._enabled:
             return "break"
-        inside = self._inside_circle(event.x, event.y)
+        inside = self._inside_button(event.x, event.y)
         was_pressed = self._pressed and inside
         self._set_pressed(False)
         self._hovered = inside
@@ -3354,6 +3298,8 @@ class RelayWindow(ExperienceUI):
         self._detail_expanded = False
         self._task_tree_signature: tuple[Any, ...] | None = None
         self._content_render_signature: tuple[Any, ...] | None = None
+        self._show_compact_guard = True
+        self._boolean_summary = False
         self._summary_values: tuple[str, str, str, str] | None = None
         self._summary_signature: tuple[Any, ...] | None = None
         self._summary_has_ellipsis = False
@@ -3381,6 +3327,7 @@ class RelayWindow(ExperienceUI):
         self._next_theme_probe = 0.0
         self._theme_preference = "system"
         self._effective_theme = "light"
+        self._font_scale = 4 / 3
         self._backdrop_enabled = False
         self.task_monitor = CodexTaskMonitor()
         self.palette = THEME_PALETTES["light"]
@@ -3423,7 +3370,6 @@ class RelayWindow(ExperienceUI):
         root.bind("<Escape>", self._on_escape, add="+")
         self._create_hit_shield()
         self._refresh_theme(force=True)
-        self._apply_safe_minimum_size()
         self._apply_responsive_layout(force=True)
         self.task_monitor.start()
         self.refresh()
@@ -3527,117 +3473,72 @@ class RelayWindow(ExperienceUI):
         return "break"
 
     def _build_ui(self) -> None:
-        header = ttk.Frame(
-            self.root,
-            padding=(16, 12, 16, 12),
-            style="HAR.TFrame",
-        )
-        self.header = header
+        header = self.header = ttk.Frame(self.root, padding=(16, 12, 16, 12), style="HAR.TFrame")
         header.grid(row=0, column=0, sticky="ew")
-        title_row = ttk.Frame(header, style="HAR.TFrame")
-        title_row.pack(fill=tk.X)
-        title_row.columnconfigure(0, weight=1)
-        ttk.Label(title_row, text="Codex金手指", style="Title.HAR.TLabel").grid(
-            row=0,
-            column=0,
-            sticky="w",
-        )
-        self.connection_label = ttk.Label(
-            title_row,
-            text="● 本地中继就绪 · 等待 Codex",
-            style="ConnectionWaiting.HAR.TLabel",
-        )
-        self.connection_label.grid(row=0, column=1, sticky="w", padx=(12, 0))
-        self.header_subtitle = ttk.Label(
-            header,
-            text=("管理员权限 · 命令继承管理员权限" if self.store.elevated else "普通用户权限 · 命令继承窗口权限"),
-            style="Subtitle.HAR.TLabel",
-        )
-        self.header_subtitle.pack(anchor=tk.W, pady=(4, 0))
-        preferences = ttk.Frame(header, style="HAR.TFrame")
-        self.preferences_row = preferences
-        preferences.pack(fill=tk.X, pady=(8, 0))
-        preferences.columnconfigure(0, weight=1)
-        self.wait_policy_label = ttk.Label(
-            preferences,
-            text=(
-                f"有效期上限 {DEFAULT_POLL_WAIT_SECONDS * DEFAULT_PENDING_POLL_CYCLES} 秒"
-            ),
-            style="Meta.HAR.TLabel",
-        )
-        self.wait_policy_label.grid(row=0, column=0, sticky="w", padx=(0, 12))
-        self.theme_label = ttk.Label(
-            preferences,
-            text="外观：系统",
-            style="Meta.HAR.TLabel",
-        )
-        self.theme_label.grid(row=0, column=1, sticky="e", padx=(0, 12))
+        header.columnconfigure(1, weight=1)
+        self.brand_mark = ttk.Label(header, style="HAR.TLabel", takefocus=False)
+        self.brand_mark.grid(row=0, column=0, rowspan=2, padx=(0, 10))
+        self.brand_title = ttk.Label(header, text="Codex 金手指", style="Title.HAR.TLabel")
+        self.brand_title.grid(row=0, column=1, sticky="sw")
+        self.permission_text = ("管理员权限 · 命令继承管理员权限" if self.store.elevated
+                                else "普通用户权限 · 命令继承窗口权限")
+        self.header_subtitle = ttk.Label(header, text=self.permission_text, style="Subtitle.HAR.TLabel")
+        self.header_subtitle.grid(row=1, column=1, sticky="nw")
+
+        preferences = self.preferences_row = ttk.Frame(header, style="HAR.TFrame")
+        preferences.grid(row=0, column=2, rowspan=2, sticky="e")
         self.sound_toggle = ttk.Checkbutton(
-            preferences,
-            text="提示音",
-            variable=self.sound_enabled,
-            command=self._on_sound_toggle,
-            style="HAR.TCheckbutton",
-            takefocus=True,
+            preferences, text="提示音", variable=self.sound_enabled, command=self._on_sound_toggle,
+            style="HAR.TCheckbutton", takefocus=True,
         )
-        self.sound_toggle.grid(row=0, column=2, sticky="e")
+        self.sound_toggle.grid(row=0, column=2, padx=(0, 4))
         self.computer_use_guidance_button = ttk.Button(
-            preferences,
-            text="更多",
-            command=self.show_tools_menu,
-            style="Diag.HAR.TButton",
-            width=0,
-            takefocus=True,
+            preferences, text="更多", command=self.show_tools_menu, style="Diag.HAR.TButton"
         )
-        self.computer_use_guidance_button.grid(
-            row=0, column=3, sticky="e", padx=(8, 0)
-        )
+        self.computer_use_guidance_button.grid(row=0, column=3, padx=(8, 0))
         self.diagnostics_button = ttk.Button(
-            preferences,
-            text="接入检查",
-            command=self.show_diagnostics,
-            style="Diag.HAR.TButton",
-            width=0,
-            takefocus=True,
+            preferences, text="接入检查", command=self.show_connection_guide, style="Diag.HAR.TButton"
         )
-        self.diagnostics_button.grid(row=0, column=4, sticky="e", padx=(8, 0))
-        auto_preferences = ttk.Frame(header, style="HAR.TFrame")
-        auto_preferences.pack(fill=tk.X, pady=(8, 0))
-        ttk.Label(
-            auto_preferences, text="自动审批等待：", style="Meta.HAR.TLabel"
-        ).grid(row=0, column=0, sticky="w")
+        self.diagnostics_button.grid(row=0, column=4, padx=(8, 0))
+
+        timer = self.timer_panel = ttk.Frame(header, style="Panel.HAR.TFrame", padding=(14, 8))
+        timer.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(12, 0))
+        timer.columnconfigure(4, weight=1)
+        self.timer_label = ttk.Label(timer, text="自动审批等待", style="Timer.HAR.TLabel")
+        self.timer_label.grid(row=0, column=0, sticky="w")
         self.auto_approve_wait_input = ttk.Spinbox(
-            auto_preferences,
-            from_=0,
-            to=MAX_AUTO_APPROVE_WAIT_SECONDS,
-            increment=1,
-            width=5,
-            textvariable=self.auto_approve_wait_value,
-            style="HAR.TSpinbox",
-            takefocus=True,
+            timer, from_=0, to=MAX_AUTO_APPROVE_WAIT_SECONDS, increment=1, width=5,
+            textvariable=self.auto_approve_wait_value, justify=tk.CENTER,
+            style="HAR.TSpinbox", takefocus=True,
         )
-        self.auto_approve_wait_input.grid(row=0, column=1, sticky="w", padx=(4, 8))
+        self.auto_approve_wait_input.grid(row=0, column=1, padx=(10, 8))
         self.auto_approve_wait_input.bind("<Return>", self._apply_auto_approve_wait)
-        ttk.Label(
-            auto_preferences, text="秒（0 = 关闭）", style="Meta.HAR.TLabel"
-        ).grid(row=0, column=2, sticky="w")
+        ttk.Label(timer, text="秒（0 关闭）", style="TimerStatus.HAR.TLabel").grid(row=0, column=2)
         self.auto_approve_apply_button = ttk.Button(
-            auto_preferences,
-            text="应用",
-            command=self._apply_auto_approve_wait,
-            style="Diag.HAR.TButton",
-            width=0,
-            takefocus=True,
+            timer, text="应用", command=self._apply_auto_approve_wait, style="Quiet.HAR.TButton"
         )
-        self.auto_approve_apply_button.grid(row=0, column=3, sticky="w", padx=(8, 0))
+        self.auto_approve_apply_button.grid(row=0, column=3, padx=(4, 0))
         self.auto_approve_status = ttk.Label(
-            auto_preferences, text="", style="Meta.HAR.TLabel", justify=tk.LEFT
+            timer, text="", style="TimerStatus.HAR.TLabel", justify=tk.RIGHT, anchor=tk.E
         )
-        self.auto_approve_status.grid(row=1, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        self.auto_approve_status.grid(row=0, column=4, sticky="ew", padx=(12, 0))
+
+        footer = self.footer = ttk.Frame(self.root, padding=(18, 8, 18, 10), style="HAR.TFrame")
+        footer.grid(row=2, column=0, sticky="ew")
+        footer.columnconfigure(0, weight=1)
+        self.connection_label = ttk.Label(footer, style="ConnectionWaiting.HAR.TLabel")
+        self.connection_label.grid(row=0, column=0, sticky="w")
+        self.wait_policy_label = ttk.Label(
+            footer, text=f"有效期上限 {DEFAULT_POLL_WAIT_SECONDS * DEFAULT_PENDING_POLL_CYCLES} 秒",
+            style="Meta.HAR.TLabel",
+        )
+        self.wait_policy_label.grid(row=0, column=1, sticky="e", padx=(12, 20))
+        self.theme_label = ttk.Label(footer, style="Meta.HAR.TLabel")
+        self.theme_label.grid(row=0, column=2, sticky="e")
         main = ttk.Frame(
             self.root,
-            padding=(16, 0, 16, 16),
-            style="HAR.TFrame",
+            padding=(16, 0, 16, 0),
+            style="Main.HAR.TFrame",
         )
         self.main = main
         main.grid(row=1, column=0, sticky="nsew")
@@ -3646,9 +3547,9 @@ class RelayWindow(ExperienceUI):
         main.columnconfigure(2, weight=0, minsize=0)
         main.rowconfigure(0, weight=1)
 
-        left = ttk.Frame(main, padding=16, style="Card.HAR.TFrame")
+        left = ttk.Frame(main, padding=(16, 14, 16, 16), style="Panel.HAR.TFrame")
         self.task_panel = left
-        left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         left.columnconfigure(0, weight=1)
         left.rowconfigure(2, weight=1)
 
@@ -3703,22 +3604,31 @@ class RelayWindow(ExperienceUI):
             height=8,
             style="HAR.Treeview",
         )
-        self.tree.heading("#0", text="任务 / 请求")
+        self.tree.heading("#0", text="  内容", anchor=tk.W)
         self.tree.heading("state", text="状态")
-        self.tree.heading("source", text="来源")
+        self.tree.heading("source", text="来源", anchor=tk.CENTER)
         self.tree.column("#0", width=210, minwidth=130, stretch=True)
         self.tree.column("state", width=68, minwidth=60, stretch=False, anchor=tk.CENTER)
-        self.tree.column("source", width=92, minwidth=72, stretch=False)
+        self.tree.column("source", width=92, minwidth=72, stretch=False, anchor=tk.CENTER)
         scrollbar = ttk.Scrollbar(
             tree_frame,
             orient=tk.VERTICAL,
             command=self.tree.yview,
             style="HAR.Vertical.TScrollbar",
         )
-        self.tree.configure(yscrollcommand=scrollbar.set)
+        def sync_scrollbar(first, last):
+            scrollbar.set(first, last)
+            overflow = float(first) > 0 or float(last) < 1
+            if overflow and not scrollbar.winfo_manager():
+                scrollbar.grid()
+            elif not overflow and scrollbar.winfo_manager():
+                scrollbar.grid_remove()
+
+        self.tree.configure(yscrollcommand=sync_scrollbar)
         self.tree.grid(row=0, column=0, sticky="nsew")
         scrollbar.grid(row=0, column=1, sticky="ns")
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
+        self.tree.bind("<Configure>", self._size_empty_state, add="+")
         self.tree_empty_label = ttk.Label(
             tree_frame,
             text="",
@@ -3766,64 +3676,43 @@ class RelayWindow(ExperienceUI):
         )
         self.status_label.grid(row=4, column=0, sticky="ew", pady=(8, 0))
 
-        center = ttk.Frame(main, padding=16, style="Card.HAR.TFrame")
+        center = ttk.Frame(main, padding=(18, 14, 18, 16), style="Panel.HAR.TFrame")
         self.decision_panel = center
-        center.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+        center.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         center.columnconfigure(0, weight=1)
-        center.rowconfigure(6, weight=1, minsize=WINDOW_DECISION_STAGE_MIN_HEIGHT + 12)
+        center.rowconfigure(6, weight=1, minsize=WINDOW_DECISION_STAGE_MIN_HEIGHT)
+        decision_header = self.decision_header = ttk.Frame(center, style="Card.HAR.TFrame")
+        decision_header.grid(row=0, column=0, sticky="ew")
+        decision_header.columnconfigure(0, weight=1)
         self.decision_heading_label = ttk.Label(
-            center,
-            text="授权确认",
-            style="CardSection.HAR.TLabel",
+            decision_header, text="授权确认", style="CardSection.HAR.TLabel"
         )
         self.decision_heading_label.grid(row=0, column=0, sticky="w")
-        self.source_label = ttk.Label(
-            center,
-            text="尚未选择授权请求",
-            style="CardMeta.HAR.TLabel",
-        )
-        self.source_label.grid(row=1, column=0, sticky="ew", pady=(8, 0))
-        self.action_label = ttk.Label(
-            center,
-            text="等待一个明确、单次、可核对的动作",
-            style="DecisionTitle.HAR.TLabel",
-            anchor=tk.W,
-            justify=tk.LEFT,
-            wraplength=310,
-        )
-        self.action_label.grid(row=2, column=0, sticky="ew", pady=(4, 0))
-        self.target_label = ttk.Label(
-            center,
-            text="",
-            style="DecisionTarget.HAR.TLabel",
-            anchor=tk.W,
-            justify=tk.LEFT,
-            wraplength=310,
-        )
-        self.target_label.grid(row=3, column=0, sticky="ew", pady=(8, 0))
-        self.risk_label = ttk.Label(
-            center,
-            text="",
-            style="Risk.HAR.TLabel",
-            anchor=tk.W,
-            justify=tk.LEFT,
-            wraplength=310,
-        )
-        self.risk_label.grid(row=4, column=0, sticky="ew", pady=(4, 0))
         self.detail_toggle_button = ttk.Button(
-            center,
-            text="详细参数 ›",
-            command=self.toggle_detail,
-            style="Detail.HAR.TButton",
-            state=tk.DISABLED,
-            takefocus=True,
+            decision_header, text="详细参数 ›", command=self.toggle_detail,
+            style="Detail.HAR.TButton", state=tk.DISABLED, takefocus=True,
         )
-        self.detail_toggle_button.grid(row=5, column=0, sticky="w", pady=(8, 0))
+        self.detail_toggle_button.grid(row=0, column=2, sticky="e")
+        self.source_label = ttk.Label(center, style="CardMeta.HAR.TLabel")
+        self.source_label.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        self.action_label = ttk.Label(
+            center, style="DecisionTitle.HAR.TLabel", anchor=tk.W, justify=tk.LEFT,
+        )
+        self.action_label.grid(row=2, column=0, sticky="ew", pady=(12, 0))
+        self.answer_row = ttk.Frame(center, style="Answer.HAR.TFrame", padding=(12, 8))
+        self.answer_row.grid(row=3, column=0, sticky="ew", pady=(12, 0))
+        self.answer_row.columnconfigure(0, weight=1)
+        self.target_label = ttk.Label(
+            self.answer_row, style="Answer.HAR.TLabel", justify=tk.LEFT, anchor=tk.W,
+        )
+        self.target_label.grid(row=0, column=0, sticky="ew")
+        self.risk_label = ttk.Label(center, style="Risk.HAR.TLabel", justify=tk.LEFT, anchor=tk.W)
+        self.risk_label.grid(row=4, column=0, sticky="ew", pady=(8, 0))
 
         self.decision_stage = ttk.Frame(
             center, style="Card.HAR.TFrame", height=WINDOW_DECISION_STAGE_MIN_HEIGHT
         )
-        self.decision_stage.grid(row=6, column=0, sticky="nsew", pady=(12, 0))
+        self.decision_stage.grid(row=6, column=0, sticky="nsew", pady=(4, 0))
         self.decision_stage.grid_propagate(False)
         self.decision_stage.bind("<Configure>", self._schedule_decision_layout)
         self.stop_button = CircularButton(
@@ -3869,9 +3758,9 @@ class RelayWindow(ExperienceUI):
             style="Guard.HAR.TLabel",
             anchor=tk.CENTER,
         )
-        self.guard_label.grid(row=8, column=0, sticky="ew", pady=(4, 0))
+        self.guard_label.grid(row=8, column=0, sticky="ew", pady=(6, 0))
 
-        detail_panel = ttk.Frame(main, padding=(14, 13), style="Card.HAR.TFrame")
+        detail_panel = ttk.Frame(main, padding=(18, 14), style="Panel.HAR.TFrame")
         self.detail_panel = detail_panel
         detail_panel.grid(
             row=0,
@@ -3926,15 +3815,45 @@ class RelayWindow(ExperienceUI):
         self.detail.bind("<MouseWheel>", self._on_detail_mousewheel)
         detail_panel.grid_remove()
 
+    def _fit_compact_position(self) -> None:
+        if not self.root.winfo_ismapped() or self.root.state() != "normal":
+            return
+        limits = native_window_top_limits(self.root)
+        if limits is None:
+            return
+        x, y = self.root.winfo_x(), self.root.winfo_y()
+        # Restore the original position on collapse unless the user moved the window.
+        origin = y
+        if self._compact_restore and self._compact_restore[:2] == (x, y):
+            origin = self._compact_restore[2]
+        top = max(limits[0], min(origin, limits[1]))
+        self._compact_restore = (x, top, origin) if top != origin else None
+        if top != y:
+            self.root.geometry(f"+{x}+{top}")
+            self.root.update_idletasks()
+
     def _apply_safe_minimum_size(self) -> None:
         """Keep the window Snap-safe while retaining a usable vertical floor."""
 
         self.root.update_idletasks()
+        if self._compact_mode:
+            content = self.decision_panel.winfo_reqheight()
+            if self._detail_expanded:
+                content = max(content, 230)
+            if self._queue_expanded:
+                content += self.task_panel.winfo_reqheight() + 6
+            minimum = (self.COMPACT_WIDTH, max(
+                self.COMPACT_IDLE_HEIGHT, self.header.winfo_reqheight() + content + 2
+            ))
+            if self.root.minsize() != minimum:
+                self.root.minsize(*minimum)
+                self._fit_compact_position()
+            return
         minimum_height = max(
             WINDOW_MIN_HEIGHT,
             self.header.winfo_reqheight()
             + self.decision_panel.winfo_reqheight()
-            + 16,
+            + self.footer.winfo_reqheight(),
         )
         self.root.minsize(WINDOW_SNAP_MIN_WIDTH, minimum_height)
 
@@ -3962,13 +3881,15 @@ class RelayWindow(ExperienceUI):
         self._apply_responsive_layout()
 
     def _apply_responsive_layout(self, *, force: bool = False) -> None:
-        width = max(WINDOW_SNAP_MIN_WIDTH, self.root.winfo_width())
-        self.auto_approve_status.configure(wraplength=max(200, width - 32))
+        small = self._compact_mode
+        width = max(self.COMPACT_WIDTH if small else WINDOW_SNAP_MIN_WIDTH, self.root.winfo_width())
         layout = responsive_window_layout(width)
-        signature = (width, self._compact_layout, *layout.values())
+        signature = (width, small, self._queue_expanded, self._timer_expanded)
         if not force and signature == self._responsive_layout_signature:
             return
 
+        self._font_scale = fit_fonts(self.style, width)
+        self.root.rowconfigure(1, minsize=0 if small else WINDOW_MIN_CONTENT_HEIGHT)
         self.main.columnconfigure(
             0,
             weight=int(layout["left_weight"]),
@@ -4000,7 +3921,6 @@ class RelayWindow(ExperienceUI):
 
         if layout["show_wait_policy"]:
             self.wait_policy_label.grid()
-            self.theme_label.grid_configure(column=1, sticky="e")
             self.restart_button.grid_configure(
                 row=0,
                 column=1,
@@ -4011,7 +3931,6 @@ class RelayWindow(ExperienceUI):
             )
         else:
             self.wait_policy_label.grid_remove()
-            self.theme_label.grid_configure(column=0, sticky="w")
             self.restart_button.grid_configure(
                 row=2,
                 column=0,
@@ -4024,12 +3943,31 @@ class RelayWindow(ExperienceUI):
         # Query the actual stretched cards, not their minimum widths. This also
         # keeps previews accurate at intermediate sizes and with native fonts.
         self._apply_experience_layout()
+        narrow = layout["compact"]
+        stage_height = self.COMPACT_STAGE if small else WINDOW_DECISION_STAGE_MIN_HEIGHT
+        self.decision_panel.configure(style="Card.HAR.TFrame" if small else "Panel.HAR.TFrame",
+                                      padding=0 if small else
+                                      (12, 10, 12, 12) if narrow else (18, 14, 18, 16))
+        self.decision_stage.configure(height=stage_height)
+        self.decision_header.columnconfigure(0, weight=0 if small else 1)
+        self.decision_header.columnconfigure(1, weight=1 if small else 0)
+        self.decision_heading_label.configure(style="Timer.HAR.TLabel" if small else "CardSection.HAR.TLabel")
+        self.action_label.configure(style="CompactTitle.HAR.TLabel" if small else "DecisionTitle.HAR.TLabel")
+        self.source_label.configure(style="Guard.HAR.TLabel" if small else "CardMeta.HAR.TLabel")
+        self.target_label.configure(style="CompactAnswer.HAR.TLabel" if small else "Answer.HAR.TLabel")
+        self.detail_toggle_button.configure(padding=(5, 0) if small else (10, 7))
+        self.other_option_button.configure(padding=(6, 0) if small else (10, 7))
+        self.answer_row.configure(padding=(6, 0) if small else (8, 5) if narrow else (12, 8))
+        self._layout_decision_stage()
         self.root.update_idletasks()
+        timer_controls = self.timer_panel.grid_bbox(0, 0, 3, 0)[2]
+        self.auto_approve_status.configure(wraplength=width - 40 if small else max(170, width - timer_controls - 76))
         content_width = max(220, width - 32)
         left_wrap = max(190, self.task_panel.winfo_width() - 32)
-        decision_wrap = max(190, self.decision_panel.winfo_width() - 32)
-        self.header_subtitle.configure(wraplength=content_width)
+        decision_wrap = max(190, self.decision_panel.winfo_width() - 36)
+        self.header_subtitle.configure(wraplength=max(150, content_width - self.preferences_row.winfo_reqwidth() - 62))
         self.inventory_label.configure(wraplength=left_wrap)
+        self.status_label.configure(wraplength=left_wrap)
         restart_wrap = max(120, left_wrap - 24)
         if not layout["compact"]:
             restart_wrap = max(120, restart_wrap - self.restart_button.winfo_reqwidth() - 12)
@@ -4037,9 +3975,9 @@ class RelayWindow(ExperienceUI):
         self.tree_empty_label.configure(wraplength=max(120, self.tree.winfo_width() - 24))
         self.source_label.configure(wraplength=decision_wrap)
         self.action_label.configure(wraplength=decision_wrap)
-        self.target_label.configure(wraplength=decision_wrap)
+        self.decision_state_label.configure(wraplength=decision_wrap, justify=tk.CENTER)
         self.risk_label.configure(wraplength=decision_wrap)
-        self.guard_label.configure(wraplength=decision_wrap)
+        self.guard_label.configure(wraplength=decision_wrap, justify=tk.CENTER)
         if self._fit_decision_summary():
             self._content_render_signature = None
         if self._detail_expanded:
@@ -4052,6 +3990,8 @@ class RelayWindow(ExperienceUI):
             text=self._theme_summary(backdrop_enabled=self._backdrop_enabled)
         )
         self._responsive_layout_signature = signature
+        if force:
+            self._content_render_signature = None
         # Recompute the ellipsized task title after the stretched Treeview
         # column settles at its new width.
         self._task_tree_signature = None
@@ -4059,8 +3999,9 @@ class RelayWindow(ExperienceUI):
         self._schedule_decision_layout()
 
     def _set_decision_summary(
-        self, source: str, action: str, target: str = "", risk: str = ""
+        self, source: str, action: str, target: str = "", risk: str = "", *, boolean: bool = False
     ) -> None:
+        self._boolean_summary = boolean
         self._summary_values = (source, action, target, risk)
         if self._fit_decision_summary():
             self._apply_safe_minimum_size()
@@ -4069,23 +4010,61 @@ class RelayWindow(ExperienceUI):
         if self._summary_values is None:
             return False
         compact = responsive_window_layout(self.root.winfo_width())["compact"]
-        width = max(186, self.decision_panel.winfo_width() - 36)
+        small = self._compact_mode
+        inline = small and self._decision_mode == "request"
+        width = max(186, self.decision_panel.winfo_width() - (10 if small else 28 if compact else 40))
         labels = (self.source_label, self.action_label, self.target_label, self.risk_label)
         fonts = tuple(self.style.lookup(str(label.cget("style")), "font") for label in labels)
-        signature = (width, compact, fonts, self._summary_values)
+        option_width = self.other_option_button.winfo_reqwidth() + 10 if self.other_option_button.grid_info() else 0
+        signature = (width, compact, small, inline, fonts, self._font_scale, option_width,
+                     self._boolean_summary, self._summary_values)
         if signature == self._summary_signature:
             return False
         self._summary_has_ellipsis = False
+        values = self._summary_values
+        if inline and self._boolean_summary:
+            # Keep both outcomes visible. Only use one line if both fit in full.
+            combined = f"{values[2]}  ·  {values[3]}"
+            if tkfont.nametofont(str(fonts[2]), root=self.root).measure(combined) <= width - 28:
+                values = (values[0], values[1], combined, "")
+        if inline:
+            self.decision_heading_label.grid_remove()
+            self.action_label.grid(in_=self.decision_header, row=0, column=0, sticky="w", padx=(4, 0), pady=0)
+        else:
+            self.decision_heading_label.grid()
+            self.action_label.grid(in_=self.decision_panel, row=2, column=0, sticky="ew", padx=0)
+        if self._summary_values[2]:
+            self.answer_row.grid(pady=(0 if small else 8 if compact else 12, 0))
+        else:
+            self.answer_row.grid_remove()
         for label, value, font_spec, line_count in zip(
-            labels, self._summary_values, fonts, (1, 2, 1 if compact else 2, 2)
+            labels, values, fonts, (1, 2, 2, 2)
         ):
-            font = tkfont.Font(root=self.root, font=font_spec)
+            font = tkfont.nametofont(str(font_spec), root=self.root)
+            available = max(82, width - 28 - option_width) if label is self.target_label else width
+            if inline and label is self.action_label:
+                available = width - 110
+            if small and label is self.source_label:
+                if inline:
+                    title = tkfont.nametofont(str(fonts[1]), root=self.root)
+                    available = width - title.measure(self._summary_values[1]) - 116
+                    if available < 44:
+                        label.grid_remove()
+                        continue
+                    value = value.partition(" · ")[0]
+                else:
+                    available = max(42, width - self.decision_heading_label.winfo_reqwidth() - 112)
             preview = fit_summary_lines(
-                value, measure=font.measure, width=width, max_lines=line_count
+                value, measure=font.measure, width=available, max_lines=line_count
             )
             self._summary_has_ellipsis |= "…" in preview
-            label.configure(text=preview, wraplength=width)
-            if value:
+            label.configure(text=preview, wraplength=available)
+            if value and label is self.action_label:
+                if not inline:
+                    label.grid(pady=(1 if small else 8 if compact else 12, 0))
+            elif value and label is self.risk_label:
+                label.grid(pady=(3 if small else 8, 0))
+            elif value:
                 label.grid()
             else:
                 label.grid_remove()
@@ -4109,13 +4088,26 @@ class RelayWindow(ExperienceUI):
             return
         width = max(1, self.decision_stage.winfo_width())
         height = max(1, self.decision_stage.winfo_height())
+        if self._compact_mode:
+            if width < 120 or height < 84:
+                return
+            gap = 4
+            left = (width - gap) // 2
+            top = (height - gap) // 2
+            self.approve_button.set_shape(width - gap - left, height)
+            self.stop_button.set_shape(left, top)
+            self.reject_button.set_shape(left, height - gap - top)
+            self.approve_button.place(x=left + gap, y=0)
+            self.stop_button.place(x=0, y=0)
+            self.reject_button.place(x=0, y=top + gap)
+            return
         layout = decision_button_layout(width, height)
         stop_x, stop_y, auxiliary_size = layout["stop"]
         approve_x, approve_y, approve_size = layout["approve"]
         reject_x, reject_y, reject_size = layout["reject"]
-        self.approve_button.set_diameter(approve_size)
-        self.stop_button.set_diameter(auxiliary_size)
-        self.reject_button.set_diameter(reject_size)
+        self.approve_button.set_shape(approve_size)
+        self.stop_button.set_shape(auxiliary_size)
+        self.reject_button.set_shape(reject_size)
         self.approve_button.place(x=approve_x, y=approve_y)
         self.stop_button.place(x=stop_x, y=stop_y)
         self.reject_button.place(x=reject_x, y=reject_y)
@@ -4177,6 +4169,8 @@ class RelayWindow(ExperienceUI):
                 self.root.after_idle(self.detail_toggle_button.focus_set)
         self._schedule_hit_shield_sync()
         self._content_render_signature = None
+        if self._compact_mode:
+            self._apply_safe_minimum_size()
 
     def toggle_detail(self) -> None:
         if not self._detail_expanded and self.current_request_id is None:
@@ -4193,6 +4187,9 @@ class RelayWindow(ExperienceUI):
             if self._queue_expanded:
                 self.show_request_queue()
                 return "break"
+            if self._compact_layout and self._timer_expanded:
+                self._toggle_compact_timer()
+                return "break"
             return None
         self._set_detail_expanded(False, restore_focus=True)
         if self.current_request_id is not None:
@@ -4205,342 +4202,14 @@ class RelayWindow(ExperienceUI):
         *,
         window_background: str,
     ) -> None:
-        style = self.style
-        style.configure("HAR.TFrame", background=window_background)
-        style.configure("Card.HAR.TFrame", background=palette.surface)
-        style.configure("Inset.HAR.TFrame", background=palette.surface_alt)
-        style.configure("PolicyCard.HAR.TFrame", background=palette.surface_alt)
-        style.configure(
-            "HAR.TLabel",
-            background=window_background,
-            foreground=palette.text,
-            font=("Microsoft YaHei UI", 10),
-        )
-        style.configure(
-            "Title.HAR.TLabel",
-            background=window_background,
-            foreground=palette.text,
-            font=("Microsoft YaHei UI", 18, "bold"),
-        )
-        style.configure(
-            "Subtitle.HAR.TLabel",
-            background=window_background,
-            foreground=palette.muted,
-            font=("Microsoft YaHei UI", 9),
-        )
-        style.configure(
-            "Meta.HAR.TLabel",
-            background=window_background,
-            foreground=palette.muted,
-            font=("Microsoft YaHei UI", 9),
-        )
-        style.configure(
-            "Connection.HAR.TLabel",
-            background=window_background,
-            foreground=palette.success_text,
-            font=("Microsoft YaHei UI", 9),
-        )
-        style.configure(
-            "ConnectionWaiting.HAR.TLabel",
-            background=window_background,
-            foreground=palette.muted,
-            font=("Microsoft YaHei UI", 9),
-        )
-        style.configure(
-            "ConnectionError.HAR.TLabel",
-            background=window_background,
-            foreground=palette.danger_text,
-            font=("Microsoft YaHei UI", 9, "bold"),
-        )
-        style.configure(
-            "CardSection.HAR.TLabel",
-            background=palette.surface,
-            foreground=palette.text,
-            font=("Microsoft YaHei UI", 11, "bold"),
-        )
-        style.configure(
-            "CardMeta.HAR.TLabel",
-            background=palette.surface,
-            foreground=palette.muted,
-            font=("Microsoft YaHei UI", 9),
-        )
-        style.configure(
-            "DecisionTitle.HAR.TLabel",
-            background=palette.surface,
-            foreground=palette.text,
-            font=("Microsoft YaHei UI", 13, "bold"),
-        )
-        style.configure(
-            "DecisionTarget.HAR.TLabel",
-            background=palette.surface,
-            foreground=palette.muted,
-            font=("Cascadia Mono", 9),
-        )
-        style.configure(
-            "Risk.HAR.TLabel",
-            background=palette.surface,
-            foreground="#8A4B08" if palette.name == "light" else "#F3C779",
-            font=("Microsoft YaHei UI", 9),
-        )
-        style.configure(
-            "DecisionState.HAR.TLabel",
-            background=palette.surface,
-            foreground=palette.text,
-            font=("Microsoft YaHei UI", 9, "bold"),
-        )
-        style.configure(
-            "Guard.HAR.TLabel",
-            background=palette.surface,
-            foreground=palette.muted,
-            font=("Microsoft YaHei UI", 8),
-        )
-        style.configure(
-            "InsetTitle.HAR.TLabel",
-            background=palette.surface_alt,
-            foreground=palette.text,
-            font=("Microsoft YaHei UI", 9, "bold"),
-        )
-        style.configure(
-            "InsetMeta.HAR.TLabel",
-            background=palette.surface_alt,
-            foreground=palette.muted,
-            font=("Microsoft YaHei UI", 8),
-        )
-        style.configure(
-            "Section.HAR.TLabel",
-            background=window_background,
-            foreground=palette.text,
-            font=("Microsoft YaHei UI", 10, "bold"),
-        )
-        style.configure(
-            "PolicyTitle.HAR.TLabel",
-            background=palette.surface_alt,
-            foreground=palette.text,
-            font=("Microsoft YaHei UI", 10, "bold"),
-        )
-        style.configure(
-            "PolicyLabel.HAR.TLabel",
-            background=palette.surface_alt,
-            foreground=palette.text,
-            font=("Microsoft YaHei UI", 9),
-        )
-        style.configure(
-            "PolicyUnit.HAR.TLabel",
-            background=palette.surface_alt,
-            foreground=palette.muted,
-            font=("Microsoft YaHei UI", 9),
-        )
-        style.configure(
-            "PolicyStatus.HAR.TLabel",
-            background=palette.surface_alt,
-            foreground=palette.muted,
-            font=("Microsoft YaHei UI", 9),
-        )
-        style.configure(
-            "PolicySuccess.HAR.TLabel",
-            background=palette.surface_alt,
-            foreground=palette.success_text,
-            font=("Microsoft YaHei UI", 9),
-        )
-        style.configure(
-            "PolicyError.HAR.TLabel",
-            background=palette.surface_alt,
-            foreground=palette.danger_text,
-            font=("Microsoft YaHei UI", 9),
-        )
-        style.configure(
-            "BudgetValue.HAR.TLabel",
-            background=palette.surface_alt,
-            foreground=palette.text,
-            font=("Microsoft YaHei UI", 10, "bold"),
-        )
-        style.configure(
-            "Status.HAR.TLabel",
-            background=window_background,
-            foreground=palette.muted,
-            font=("Microsoft YaHei UI", 9),
-        )
-        style.configure(
-            "HAR.TSpinbox",
-            fieldbackground=palette.surface,
-            foreground=palette.text,
-            arrowcolor=palette.muted,
-            bordercolor=palette.border,
-            lightcolor=palette.border,
-            darkcolor=palette.border,
-            insertcolor=palette.text,
-            padding=(5, 4),
-        )
-        style.map(
-            "HAR.TSpinbox",
-            bordercolor=[("focus", palette.accent)],
-            arrowcolor=[("active", palette.text)],
-        )
-        style.configure(
-            "HAR.TCheckbutton",
-            background=window_background,
-            foreground=palette.text,
-            font=("Microsoft YaHei UI", 9),
-            focuscolor=palette.accent,
-            indicatorcolor=palette.surface_alt,
-            padding=(8, 10, 8, 11),
-        )
-        style.map(
-            "HAR.TCheckbutton",
-            background=[("active", window_background)],
-            foreground=[("disabled", palette.disabled_text)],
-            indicatorcolor=[
-                ("selected", palette.accent),
-                ("active", palette.secondary_hover),
-            ],
-        )
-        style.configure(
-            "Diag.HAR.TButton",
-            background=palette.surface_alt,
-            foreground=palette.text,
-            bordercolor=palette.border,
-            lightcolor=palette.border,
-            darkcolor=palette.border,
-            focuscolor=palette.accent,
-            font=("Microsoft YaHei UI", 9),
-            padding=(12, 8, 12, 9),
-            relief=tk.FLAT,
-        )
-        for button_style, background, foreground in (
-            ("Quiet.HAR.TButton", palette.surface_alt, palette.muted),
-            ("Detail.HAR.TButton", palette.surface, palette.accent),
-        ):
-            style.configure(
-                button_style,
-                background=background,
-                foreground=foreground,
-                bordercolor=background,
-                lightcolor=background,
-                darkcolor=background,
-                focuscolor=palette.accent,
-                font=("Microsoft YaHei UI", 9),
-                padding=(8, 8, 8, 9),
-                relief=tk.FLAT,
-            )
-            style.map(
-                button_style,
-                background=[("pressed", palette.secondary_hover), ("active", palette.secondary_hover)],
-                foreground=[("disabled", palette.disabled_text)],
-            )
-        style.configure(
-            "Filter.HAR.TRadiobutton",
-            background=palette.surface_alt,
-            foreground=palette.muted,
-            bordercolor=palette.border,
-            lightcolor=palette.border,
-            darkcolor=palette.border,
-            focuscolor=palette.accent,
-            indicatorcolor=palette.surface,
-            font=("Microsoft YaHei UI", 9),
-            padding=(8, 10, 8, 11),
-            relief=tk.FLAT,
-        )
-        style.map(
-            "Filter.HAR.TRadiobutton",
-            background=[
-                ("pressed", palette.accent_pressed),
-                ("selected", palette.selection),
-                ("active", palette.accent_hover),
-            ],
-            foreground=[
-                ("disabled", palette.disabled_text),
-                ("pressed", palette.accent_text),
-                ("selected", palette.selection_text),
-                ("active", palette.accent_text),
-            ],
-            indicatorcolor=[
-                ("selected", palette.selection_text),
-                ("active", palette.accent_text),
-            ],
-        )
-        style.configure(
-            "Restart.HAR.TButton",
-            background=palette.accent,
-            foreground=palette.accent_text,
-            bordercolor=palette.accent,
-            lightcolor=palette.accent,
-            darkcolor=palette.accent,
-            focuscolor=palette.text,
-            font=("Microsoft YaHei UI", 9, "bold"),
-            padding=(12, 8, 12, 9),
-            relief=tk.FLAT,
-        )
-        style.map(
-            "Restart.HAR.TButton",
-            background=[
-                ("disabled", palette.disabled_background),
-                ("pressed", palette.accent_pressed),
-                ("active", palette.accent_hover),
-            ],
-            foreground=[("disabled", palette.disabled_text)],
-        )
-        style.map(
-            "Diag.HAR.TButton",
-            background=[
-                ("pressed", palette.accent_pressed),
-                ("active", palette.secondary_hover),
-            ],
-            foreground=[
-                ("disabled", palette.disabled_text),
-                ("pressed", palette.accent_text),
-            ],
-        )
-        style.configure(
-            "HAR.Treeview",
-            background=palette.surface,
-            fieldbackground=palette.surface,
-            foreground=palette.text,
-            bordercolor=palette.border,
-            lightcolor=palette.border,
-            darkcolor=palette.border,
-            borderwidth=1,
-            relief=tk.FLAT,
-            rowheight=WINDOW_TOUCH_TARGET,
-            font=("Microsoft YaHei UI", 9),
-        )
-        style.configure(
-            "HAR.Treeview.Heading",
-            background=palette.surface_alt,
-            foreground=palette.text,
-            bordercolor=palette.border,
-            relief=tk.FLAT,
-            font=("Microsoft YaHei UI", 9, "bold"),
-            padding=(8, 10),
-        )
-        style.map(
-            "HAR.Treeview",
-            background=[("selected", palette.selection)],
-            foreground=[("selected", palette.selection_text)],
-        )
-        style.map(
-            "HAR.Treeview.Heading",
-            background=[("active", palette.secondary_hover)],
-        )
-        style.configure(
-            "HAR.Vertical.TScrollbar",
-            background=palette.surface_alt,
-            troughcolor=window_background,
-            bordercolor=window_background,
-            arrowcolor=palette.muted,
-            lightcolor=palette.surface_alt,
-            darkcolor=palette.surface_alt,
-            arrowsize=WINDOW_TOUCH_TARGET,
-            width=WINDOW_TOUCH_TARGET,
-        )
-        style.map(
-            "HAR.Vertical.TScrollbar",
-            background=[("active", palette.secondary_hover)],
-        )
-        style.configure(
-            "HAR.TPanedwindow",
-            background=window_background,
-            sashwidth=5,
-        )
+        icons = configure_styles(self.style, palette, window_background, WINDOW_TOUCH_TARGET)
+        self._tray_icon = icons.get("tray", "")
+        if icons and hasattr(self, "brand_mark"):
+            for label, name in ((self.brand_mark, "hand"), (self.timer_label, "clock"),
+                                (self.task_section_label, "queue"), (self.decision_heading_label, "question")):
+                label.configure(image=icons[name], compound=tk.LEFT, padding=0)
+            self._size_empty_state()
+            self.root.iconphoto(True, icons["hand"])
 
     def _theme_summary(self, *, backdrop_enabled: bool) -> str:
         preference_labels = {
@@ -4645,6 +4314,8 @@ class RelayWindow(ExperienceUI):
             highlightbackground=palette.border,
             highlightcolor=palette.accent,
         )
+        self.detail.tag_configure("heading", foreground=palette.accent, spacing1=6,
+                                  font=("Microsoft YaHei UI", 10, "bold"))
         self.approve_button.apply_theme(
             palette,
             parent_background=palette.surface,
@@ -4658,11 +4329,14 @@ class RelayWindow(ExperienceUI):
             parent_background=palette.surface,
         )
         self._apply_diagnostic_theme()
-        self.tree.tag_configure("pending", foreground=palette.accent)
-        self.tree.tag_configure("running", foreground=palette.accent)
+        for window in self._experience_windows.values():
+            window.configure(background=palette.window)
+            window.event_generate("<<RelayTheme>>")
+        self.tree.tag_configure("pending", foreground=palette.text)
+        self.tree.tag_configure("running", foreground=palette.success_text)
         self.tree.tag_configure("failed", foreground=palette.danger_text)
         self.tree.tag_configure("timed_out", foreground=palette.danger_text)
-        self.tree.tag_configure("active", foreground=palette.accent)
+        self.tree.tag_configure("active", foreground=palette.success_text)
         self.tree.tag_configure("systemError", foreground=palette.danger_text)
         self.theme_label.configure(
             text=self._theme_summary(backdrop_enabled=self._backdrop_enabled)
@@ -4794,6 +4468,9 @@ class RelayWindow(ExperienceUI):
         self._activation_job = self.root.after(50, self._activate_new_request_window)
         self._play_notification_sound()
 
+    def _focus_queue(self) -> None:
+        (self.queue_button if self._compact_layout else self.tree).focus_set()
+
     def _activate_new_request_window(self) -> None:
         self._activation_job = None
         if (self.closing or self._selection_is_protected() or self._auto_approval_modal_depth > 0
@@ -4803,7 +4480,7 @@ class RelayWindow(ExperienceUI):
             try:
                 # Put keyboard focus on a non-actionable control. This activates the
                 # top-level without making Enter or Space approve a request.
-                (self.queue_button if self._compact_layout else self.tree).focus_set()
+                self._focus_queue()
             except tk.TclError:
                 pass
 
@@ -4859,15 +4536,19 @@ class RelayWindow(ExperienceUI):
         normalized = value.replace("/", "\\").rstrip("\\")
         return normalized.rsplit("\\", 1)[-1] if normalized else "Codex"
 
+    def _size_empty_state(self, _event: tk.Event[Any] | None = None) -> None:
+        # Leave the column headings visible at the Snap floor.
+        icon = self._tray_icon if self.tree.winfo_height() >= 172 else ""
+        self.tree_empty_label.configure(compound=tk.TOP, image=icon)
+
     def _refresh_task_tree(self) -> None:
         selected_before = self.current_item_id
         try:
             tree_title_width = int(self.tree.column("#0", "width"))
         except (tk.TclError, TypeError, ValueError):
             tree_title_width = 120
-        # Treeview reserves leading space for its native tree affordance. Seven
-        # pixels per display unit is a conservative YaHei UI approximation.
-        title_units = max(8, (tree_title_width - 22) // 7)
+        # Reserve the native indicator and scale display units with the queue font.
+        title_units = max(6, int((tree_title_width - 26) / (5.25 * self._font_scale)))
         entries: list[tuple[str, str, tuple[str, str], str]] = []
         for row in self._request_rows.values():
             if self._task_filter == "active" and row["state"] not in ACTIVE_STATES:
@@ -4926,7 +4607,7 @@ class RelayWindow(ExperienceUI):
                 self._tree_empty_text = None
         elif self._tree_empty_text != empty_text:
             self.tree_empty_label.configure(text=empty_text)
-            self.tree_empty_label.place(in_=self.tree, relx=0.5, rely=0.5, anchor=tk.CENTER)
+            self.tree_empty_label.place(in_=self.tree, relx=0.5, rely=0.5, y=18, anchor=tk.CENTER)
             self._tree_empty_text = empty_text
         if entries_signature == self._task_tree_signature:
             return
@@ -4975,15 +4656,36 @@ class RelayWindow(ExperienceUI):
             self.current_request_id = None
             self._render_codex_task(item_id.removeprefix("codex:"))
 
-    def _set_decision_mode(self, mode: str) -> None:
-        # Stable controls preserve the approval UI's spatial memory. Renderers
-        # keep them disabled unless a pending frozen request is selected.
+    def _layout_decision_stage(self) -> None:
+        small = self._compact_mode
+        show_controls = not small or self._decision_mode == "request"
+        stage = self.COMPACT_STAGE if small else WINDOW_DECISION_STAGE_MIN_HEIGHT
+        self.decision_panel.rowconfigure(6, minsize=stage if show_controls else 0)
+        if show_controls:
+            self.decision_stage.grid(pady=(3 if small else 4, 0))
+        else:
+            self.decision_stage.grid_remove()
+        if small and (self._decision_mode in {"empty", "task"} or
+                      (self._decision_mode == "request" and not self._show_compact_guard)):
+            self.guard_label.grid_remove()
+        else:
+            self.guard_label.grid(pady=(0 if small else 6, 0))
+        if small and self._decision_mode in {"request", "empty"}:
+            self.decision_state_label.grid_remove()
+        else:
+            self.decision_state_label.grid(pady=(0 if small else 4, 0))
+
+    def _set_decision_mode(self, mode: str, *, show_guard: bool = True) -> None:
+        # Compact mode reuses the native buttons, hiding them only when no action is available.
         if mode in {"empty", "task"}:
             self.current_request_id = None
             self.other_option_button.grid_remove()
             for button in (self.stop_button, self.approve_button, self.reject_button):
                 button.set_state(tk.DISABLED)
-        self.decision_stage.grid()
+        if self._decision_mode != mode or self._show_compact_guard != show_guard:
+            self._decision_mode = mode
+            self._show_compact_guard = show_guard
+            self._layout_decision_stage()
         self._schedule_decision_layout()
         if mode == "task":
             if self._detail_expanded:
@@ -4994,8 +4696,8 @@ class RelayWindow(ExperienceUI):
         if mode == "empty":
             if self._detail_expanded:
                 self._set_detail_expanded(False)
-            self.decision_heading_label.configure(text="等待授权请求")
-            self.guard_label.configure(text="收到请求后会显示可核对的单次动作")
+            self.decision_heading_label.configure(text="等待请求" if self._compact_mode else "等待授权请求")
+            self.guard_label.configure(text="你可以继续工作，有新请求时会收到提醒")
             return
         self.decision_heading_label.configure(text="授权确认")
         self.guard_label.configure(text="仅授权当前冻结请求")
@@ -5021,10 +4723,15 @@ class RelayWindow(ExperienceUI):
             inventory_available=self._inventory_available,
             inventory_error_code=self._inventory_error_code,
         )
-        self._set_decision_summary(source_text, action_text)
+        if self._compact_mode and self._inventory_error_code in {None, "awaiting_thread_metadata"}:
+            source_text = "暂无待确认请求" if has_hidden_items or self._inventory_available else "等待 Codex 连接"
+            action_text = ""
         self.decision_state_label.configure(text=state_text)
-        self.detail_toggle_button.configure(state=tk.NORMAL, text="开始接入检查",
-                                            command=self.show_connection_guide)
+        self._set_decision_summary(source_text, action_text)
+        self.detail_toggle_button.configure(
+            state=tk.NORMAL, text="接入检查" if self._compact_mode else "开始接入检查",
+            command=self.show_connection_guide,
+        )
         self.approve_button.set_state(tk.DISABLED)
         self.stop_button.set_state(tk.DISABLED)
         self.reject_button.set_state(tk.DISABLED)
@@ -5051,6 +4758,7 @@ class RelayWindow(ExperienceUI):
         if render_signature == self._content_render_signature:
             return
         self._set_decision_mode("task")
+        self.risk_label.configure(style="AnswerHint.HAR.TLabel")
         self._set_decision_summary(
             "只读 Codex 任务", task.title,
             f"项目 · {self._compact_source(task.cwd)}",
@@ -5125,11 +4833,11 @@ class RelayWindow(ExperienceUI):
             return
         if inventory.available:
             self.inventory_label.configure(
-                text=f"Codex 进行中 {active_codex} · 授权待确认 {pending_count} · 执行中 {running_count}"
+                text=f"Codex 进行中 {active_codex} 项"
             )
         elif inventory.error_code == "awaiting_thread_metadata":
             self.inventory_label.configure(
-                text="等待任一 Codex 任务连接金手指 · 收到请求后会自动提醒"
+                text="尚未收到 Codex 任务清单"
             )
         elif inventory.error_code == INVENTORY_UNSUPPORTED:
             self.inventory_label.configure(text="当前 Codex 版本未提供兼容的任务清单接口")
@@ -5177,7 +4885,7 @@ class RelayWindow(ExperienceUI):
         if self._auto_approval_editing or self._auto_approve_wait_seconds == 0:
             self._auto_approve_started_at.clear()
             if not self._auto_approval_editing:
-                self.auto_approve_status.configure(text="自动审批已关闭；每个请求都需要手动选择。")
+                self.auto_approve_status.configure(text="自动审批已关闭，需手动确认每个请求")
             return False
         if (
             self._auto_approval_modal_depth > 0
@@ -5186,7 +4894,7 @@ class RelayWindow(ExperienceUI):
                    for button in (self.approve_button, self.reject_button, self.stop_button))
         ):
             self._auto_approve_started_at.clear()
-            self.auto_approve_status.configure(text="正在查看详情或操作窗口，自动审批暂停；结束后重新计时。")
+            self.auto_approve_status.configure(text="已暂停自动审批，操作结束后重新计时")
             return False
         now = time.monotonic()
         pending_ids = {
@@ -5219,13 +4927,14 @@ class RelayWindow(ExperienceUI):
         if self._auto_approve_started_at:
             remaining = self._countdown_seconds(min(self._auto_approve_started_at.values()), now)
             self.auto_approve_status.configure(text=(
-                f"自动审批：{len(self._auto_approve_started_at)} 项待处理，最近 {remaining} 秒后同意"
-                " · 命令到时执行"
+                f"{len(self._auto_approve_started_at)} 项待处理，最近 {remaining} 秒后同意 · 命令到时执行"
             ))
+        elif any(row["state"] == "pending" and row.get("manual_only") for row in rows):
+            self.auto_approve_status.configure(text="当前请求需要手动确认，不会自动同意")
         else:
-            self.auto_approve_status.configure(text=(
-                f"自动审批已开启：等待 {self._auto_approve_wait_seconds} 秒 · 命令到时直接执行"
-            ))
+            self.auto_approve_status.configure(
+                text=f"自动审批已开启 · 等待 {self._auto_approve_wait_seconds} 秒后执行"
+            )
         return changed
 
     def _update_approval_button_text(self, request_id: str, *, pending: bool) -> None:
@@ -5323,10 +5032,7 @@ class RelayWindow(ExperienceUI):
             pending_count=pending_count,
             running_count=running_count,
         )
-        status_text = (
-            f"待确认 {pending_count} · 执行中 {running_count} · "
-            "当前窗口显示本次结果的取回状态"
-        )
+        status_text = f"待确认  {pending_count}     ·     执行中  {running_count}"
         if status_text != self._status_text:
             self.status_label.configure(text=status_text)
             self._status_text = status_text
@@ -5356,6 +5062,13 @@ class RelayWindow(ExperienceUI):
         self.detail.configure(state=tk.NORMAL)
         self.detail.delete("1.0", tk.END)
         self.detail.insert("1.0", text)
+        # Only style known headers. Command output and the copyable text stay intact.
+        for index, line in enumerate(text.splitlines(), 1):
+            if line in {"原始问题:", "唯一动作:", "精确目标:", "风险与中断影响:", "恢复路径:",
+                        "一次性决策回执:", "结果:", "参数数组:", "可执行文件:"}:
+                self.detail.tag_add("heading", f"{index}.0", f"{index}.end")
+            if line in {"结果:", "一次性决策回执:"}:
+                break
         self.detail.configure(state=tk.DISABLED)
         self.detail.yview_moveto(0.0 if reset_scroll else previous_fraction)
         self._detail_text = text
@@ -5392,8 +5105,11 @@ class RelayWindow(ExperienceUI):
         )
         if render_signature == self._content_render_signature:
             return
-        self._set_decision_mode("request")
-        heading, outcome, alternative = question_presentation(frozen)
+        self._set_decision_mode(
+            "result" if detail["state"] in TERMINAL_STATES else "request",
+            show_guard=frozen["kind"] != "decision" or bool(frozen.get("manual_only")),
+        )
+        heading, outcome, alternative = question_presentation(frozen, compact=self._compact_mode)
         self.decision_heading_label.configure(text=heading)
         source_project = self._one_line(
             frozen.get("source_project"), fallback="未标注项目", limit=46
@@ -5401,21 +5117,39 @@ class RelayWindow(ExperienceUI):
         source_task = self._one_line(
             frozen.get("source_task"), fallback="未标注任务", limit=46
         )
-        self._set_decision_summary(
-            f"{source_project} · {source_task}",
-            (outcome if frozen.get("kind") == "decision" else
-             self._one_line(frozen.get("exact_action"), fallback="授权请求", limit=140)),
-            ("问题 · " + str(frozen["exact_action"]) if frozen.get("kind") == "decision" else
-             "目标 · " + self._one_line(frozen.get("target"), fallback="未标注", limit=120)),
-            (alternative if frozen.get("kind") == "decision" else
-             "风险 · " + self._one_line(frozen.get("risk"), fallback="未标注", limit=110)),
-        )
-        self.guard_label.configure(text=delivery_copy(detail) if detail["state"] in TERMINAL_STATES else alternative)
-        if (detail["state"] == "pending" and frozen.get("decision_type") == "single_select"
-                and len(frozen["options"]) > 1):
+        is_question = frozen["kind"] == "decision"
+        pending = detail["state"] == "pending"
+        if pending and frozen.get("decision_type") == "single_select" and len(frozen["options"]) > 1:
             self.other_option_button.grid()
         else:
             self.other_option_button.grid_remove()
+
+        hint = delivery_copy(detail) if detail["state"] in TERMINAL_STATES else alternative
+        if is_question:
+            self.risk_label.configure(style="AnswerHint.HAR.TLabel")
+            target, note = outcome, ""
+            if detail["state"] == "answered":
+                result = detail["result"]
+                selected = result["answer"].get("selected_index")
+                label = f"已选第 {selected + 1} 项" if selected is not None else "已回答"
+                target = f"{label} · {result['reply_text']}"
+            elif not pending:
+                target = "未提交答案"
+            elif frozen["decision_type"] == "boolean":
+                note, hint = alternative, "只回复本次问题，不执行命令"
+        else:
+            self.risk_label.configure(style="Risk.HAR.TLabel")
+            target, note = "目标 · " + frozen["target"], "风险 · " + frozen["risk"]
+        if self._compact_mode and pending:
+            if frozen["kind"] == "command":
+                hint = "命令将以管理员权限执行" if self.store.elevated else "命令将以普通用户权限执行"
+            if frozen.get("manual_only"):
+                hint = "需手动确认 · " + hint
+        self.guard_label.configure(text=hint)
+        self._set_decision_summary(
+            f"{source_project} · {source_task}", frozen["exact_action"], target, note,
+            boolean=pending and is_question and frozen["decision_type"] == "boolean",
+        )
         parameter_count = 6
         if frozen.get("kind") == "command":
             arguments = frozen.get("arguments")
@@ -5424,10 +5158,14 @@ class RelayWindow(ExperienceUI):
             parameter_count = 7 + len(frozen.get("options", []))
         marker = "‹" if self._detail_expanded else "›"
         preview_hint = " · 含省略" if self._summary_has_ellipsis else ""
+        narrow = self._compact_mode or self.decision_panel.winfo_width() < 350
+        if narrow and self._summary_has_ellipsis:
+            preview_hint = "（含省略）"
         self.detail_toggle_button.configure(
             state=tk.NORMAL,
             command=self.toggle_detail,
-            text=f"详细参数 {parameter_count}项{preview_hint} {marker}",
+            text=(f"详情{preview_hint} {marker}" if narrow
+                  else f"详细参数 {parameter_count}项{preview_hint} {marker}"),
         )
         reset_scroll = request_id != self._detail_request_id
         permission_line = execution_mode_label(
@@ -5456,6 +5194,7 @@ class RelayWindow(ExperienceUI):
             ),
             f"策略版本: {poll_policy['policy_revision']}",
             permission_line,
+            *([hint] if self._compact_mode and pending else []),
             "",
             "原始问题:" if frozen["kind"] == "decision" else "唯一动作:",
             str(frozen["exact_action"]),
@@ -5541,7 +5280,6 @@ class RelayWindow(ExperienceUI):
         self._set_detail("\n".join(lines), reset_scroll=reset_scroll)
         self._detail_request_id = request_id
 
-        pending = detail["state"] == "pending"
         running = detail["state"] == "running"
         self.approve_button.set_state(tk.NORMAL if pending else tk.DISABLED)
         self.stop_button.set_text("终止" if running else "停止")
@@ -5549,14 +5287,13 @@ class RelayWindow(ExperienceUI):
         self.reject_button.set_state(tk.NORMAL if pending else tk.DISABLED)
         state_text = self._state_label(str(detail["state"]))
         if pending:
+            state_text = "需手动确认" if frozen.get("manual_only") else "待确认"
             if remaining_seconds is not None:
                 minutes, seconds = divmod(remaining_seconds, 60)
                 state_text = (
-                    f"待确认 · 剩余 {minutes:02d}:{seconds:02d} · "
+                    f"{state_text}  ·  有效期 {minutes:02d}:{seconds:02d}  ·  "
                     f"已轮询 {poll_policy['pending_polls_used']} 次"
                 )
-            else:
-                state_text = "待确认"
         elif detail["state"] == "running":
             state_text = {
                 "queued": "已获批 · 排队等待执行（同目录串行）",
@@ -5566,15 +5303,20 @@ class RelayWindow(ExperienceUI):
         elif detail["state"] == "terminated":
             state_text = "已终止执行 · 已发生的更改未撤销"
         elif detail["state"] == "answered":
-            reply = (detail.get("result") or {}).get("reply_text", "")
-            state_text = "已作答 · " + self._one_line(reply, fallback="本题答案", limit=70)
+            state_text = "已作答"
         elif (
             detail["state"] == "cancelled"
             and isinstance(detail.get("result"), dict)
             and detail["result"].get("reason_code") == "stopped_by_user"
         ):
             state_text = "已停止 · 未同意，也未拒绝"
+        if self._compact_mode and pending:
+            self.decision_state_label.grid_remove()
+        else:
+            self.decision_state_label.grid(pady=(0 if self._compact_mode else 4, 0))
         self.decision_state_label.configure(text=state_text)
+        if self._compact_mode:
+            self._apply_safe_minimum_size()
         self._content_render_signature = render_signature
 
     def approve_selected(self) -> None:
@@ -5586,7 +5328,7 @@ class RelayWindow(ExperienceUI):
         except RelayError as exc:
             self._show_modal_message(messagebox.showerror, "无法批准", exc.message, parent=self.root)
         self._render_detail(request_id)
-        self.tree.focus_set()
+        self._focus_queue()
 
     def reject_selected(self) -> None:
         request_id = self.current_request_id
@@ -5597,7 +5339,7 @@ class RelayWindow(ExperienceUI):
         except RelayError as exc:
             self._show_modal_message(messagebox.showerror, "无法拒绝", exc.message, parent=self.root)
         self._render_detail(request_id)
-        self.tree.focus_set()
+        self._focus_queue()
 
     def stop_selected(self) -> None:
         request_id = self.current_request_id
@@ -5618,7 +5360,7 @@ class RelayWindow(ExperienceUI):
         except RelayError as exc:
             self._show_modal_message(messagebox.showerror, "无法停止", exc.message, parent=self.root)
         self._render_detail(request_id)
-        self.tree.focus_set()
+        self._focus_queue()
 
     def request_safe_restart(self) -> None:
         if self._restart_in_progress or self.closing:

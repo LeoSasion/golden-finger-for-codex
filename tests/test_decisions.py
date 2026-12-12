@@ -199,8 +199,10 @@ class DecisionWindowTests(unittest.TestCase):
                 window.refresh()
                 request_id = snapshot["request_id"]
                 self.assertEqual(window.current_request_id, request_id)
-                self.assertIn("同意后", window._summary_values[1])
-                self.assertIn("是否不再提示", window._summary_values[2])
+                self.assertEqual(window.action_label.cget("text"), "是否不再提示？")
+                self.assertIn("同意后", window.target_label.cget("text"))
+                self.assertEqual(window.target_label.master, window.other_option_button.master)
+                self.assertEqual(bool(window.other_option_button.grid_info()), kind == "single_select")
                 text = window.detail.get("1.0", "end")
                 self.assertIn("是否不再提示？", text)
                 self.assertIn("原始问题", text)
