@@ -667,11 +667,12 @@ def safe_transparent_client(
     return bool(backdrop_enabled and hit_shield_ready)
 
 
-def native_toplevel_hwnd(root: tk.Misc) -> int | None:
+def native_toplevel_hwnd(root: tk.Misc, *, flush: bool = True) -> int | None:
     if os.name != "nt":
         return None
     try:
-        root.update_idletasks()
+        if flush:
+            root.update_idletasks()
         user32 = ctypes.windll.user32
         user32.GetParent.argtypes = (ctypes.c_void_p,)
         user32.GetParent.restype = ctypes.c_void_p
@@ -710,8 +711,9 @@ def place_native_window_behind(front: tk.Misc, back: tk.Misc) -> bool:
 
     if os.name != "nt":
         return False
-    front_hwnd = native_toplevel_hwnd(front)
-    back_hwnd = native_toplevel_hwnd(back)
+    # Both windows are already mapped. Avoid re-entering Tk's idle queue on each move.
+    front_hwnd = native_toplevel_hwnd(front, flush=False)
+    back_hwnd = native_toplevel_hwnd(back, flush=False)
     if front_hwnd is None or back_hwnd is None:
         return False
     try:
@@ -726,15 +728,15 @@ def place_native_window_behind(front: tk.Misc, back: tk.Misc) -> bool:
             ctypes.c_uint,
         )
         user32.SetWindowPos.restype = ctypes.c_int
-        flags = 0x0001 | 0x0002 | 0x0010 | 0x0200
+        flags = 0x0010 | 0x0200  # SWP_NOACTIVATE | SWP_NOOWNERZORDER
         return bool(
             user32.SetWindowPos(
                 ctypes.c_void_p(back_hwnd),
                 ctypes.c_void_p(front_hwnd),
-                0,
-                0,
-                0,
-                0,
+                front.winfo_rootx(),
+                front.winfo_rooty(),
+                front.winfo_width(),
+                front.winfo_height(),
                 flags,
             )
         )
@@ -3406,20 +3408,26 @@ class RelayWindow(ExperienceUI):
             self._hit_shield_window = None
             self._hit_shield_ready = False
 
-    def _schedule_hit_shield_sync(self, _event: tk.Event[Any] | None = None) -> None:
-        if self.closing or self._hit_shield_window is None:
+    def _schedule_hit_shield_sync(self, event: tk.Event[Any] | None = None) -> None:
+        if (
+            self.closing
+            or not self._backdrop_enabled
+            or self._hit_shield_window is None
+            or (event is not None and event.widget is not self.root)
+            or self._hit_shield_sync_job is not None
+        ):
             return
-        if self._hit_shield_sync_job is not None:
-            try:
-                self.root.after_cancel(self._hit_shield_sync_job)
-            except tk.TclError:
-                pass
-        try:
-            self._hit_shield_sync_job = self.root.after_idle(self._sync_hit_shield)
-        except tk.TclError:
-            self._hit_shield_sync_job = None
+        # One pending callback samples the latest client bounds, even in a burst.
+        self._hit_shield_sync_job = self.root.after_idle(self._run_hit_shield_sync)
 
-    def _hide_hit_shield(self, _event: tk.Event[Any] | None = None) -> None:
+    def _run_hit_shield_sync(self) -> None:
+        self._hit_shield_sync_job = None
+        if self._backdrop_enabled:
+            self._sync_hit_shield()
+
+    def _hide_hit_shield(self, event: tk.Event[Any] | None = None) -> None:
+        if event is not None and event.widget is not self.root:
+            return
         shield = self._hit_shield_window
         self._hit_shield_ready = False
         if shield is None:
@@ -3430,38 +3438,32 @@ class RelayWindow(ExperienceUI):
             pass
 
     def _sync_hit_shield(self) -> bool:
-        self._hit_shield_sync_job = None
         shield = self._hit_shield_window
         if self.closing or shield is None:
             return False
         try:
             if self.root.state() in {"iconic", "withdrawn"}:
-                shield.withdraw()
-                self._hit_shield_ready = False
+                self._hide_hit_shield()
                 return False
-            self.root.update_idletasks()
-            width = max(1, self.root.winfo_width())
-            height = max(1, self.root.winfo_height())
-            x = self.root.winfo_rootx()
-            y = self.root.winfo_rooty()
-            shield.configure(background=self.palette.window)
-            shield.geometry(f"{width}x{height}+{x}+{y}")
-            shield.attributes("-alpha", WINDOW_HIT_SHIELD_OPACITY)
-            shield.attributes("-topmost", self._attention_active)
-            shield.deiconify()
-            shield.update_idletasks()
-            ready = place_native_window_behind(self.root, shield)
-            if not ready:
-                shield.withdraw()
-            self._hit_shield_ready = ready
-            if not ready and self._backdrop_enabled:
-                self._fall_back_to_opaque_client()
-            return ready
+            if not self._hit_shield_ready:
+                # Map under the current client, never at the previous screen position.
+                shield.geometry(
+                    f"{self.root.winfo_width()}x{self.root.winfo_height()}"
+                    f"+{self.root.winfo_rootx()}+{self.root.winfo_rooty()}"
+                )
+                shield.attributes("-topmost", self._attention_active)
+                shield.deiconify()
+                shield.update_idletasks()
+            if place_native_window_behind(self.root, shield):
+                self._hit_shield_ready = True
+                return True
         except tk.TclError:
-            self._hit_shield_ready = False
-            if self._backdrop_enabled:
-                self._fall_back_to_opaque_client()
-            return False
+            pass
+        if self._backdrop_enabled:
+            self._fall_back_to_opaque_client()
+        else:
+            self._hide_hit_shield()
+        return False
 
     def _on_hit_shield_pointer(self, _event: tk.Event[Any]) -> str:
         try:
@@ -3863,6 +3865,12 @@ class RelayWindow(ExperienceUI):
     ) -> None:
         if self.closing or (event is not None and event.widget is not self.root):
             return
+        if (
+            event is not None
+            and self._responsive_layout_signature
+            and event.width == self._responsive_layout_signature[0]
+        ):
+            return
         if self._responsive_layout_job is not None:
             try:
                 self.root.after_cancel(self._responsive_layout_job)
@@ -3956,7 +3964,10 @@ class RelayWindow(ExperienceUI):
         self.source_label.configure(style="Guard.HAR.TLabel" if small else "CardMeta.HAR.TLabel")
         self.target_label.configure(style="CompactAnswer.HAR.TLabel" if small else "Answer.HAR.TLabel")
         self.detail_toggle_button.configure(padding=(5, 0) if small else (10, 7))
-        self.other_option_button.configure(padding=(6, 0) if small else (10, 7))
+        self.other_option_button.configure(
+            text="选项" if small else "选其他",
+            style="Options.HAR.TButton" if small else "Choose.HAR.TButton",
+        )
         self.answer_row.configure(padding=(6, 0) if small else (8, 5) if narrow else (12, 8))
         self._layout_decision_stage()
         self.root.update_idletasks()
@@ -4093,13 +4104,20 @@ class RelayWindow(ExperienceUI):
                 return
             gap = 4
             left = (width - gap) // 2
-            top = (height - gap) // 2
             self.approve_button.set_shape(width - gap - left, height)
-            self.stop_button.set_shape(left, top)
-            self.reject_button.set_shape(left, height - gap - top)
             self.approve_button.place(x=left + gap, y=0)
-            self.stop_button.place(x=0, y=0)
-            self.reject_button.place(x=0, y=top + gap)
+            # Split the left column into equal rows, distributing odd pixels.
+            rows = 3 if self._has_options else 2
+            step = (height + gap) / rows
+            if self._has_options:
+                self.other_option_button.place(in_=self.decision_stage, x=0, y=0,
+                                               width=left, height=round(step) - gap)
+            stop_y = round((rows - 2) * step)
+            reject_y = round((rows - 1) * step)
+            self.stop_button.set_shape(left, reject_y - gap - stop_y)
+            self.reject_button.set_shape(left, height - reject_y)
+            self.stop_button.place(x=0, y=stop_y)
+            self.reject_button.place(x=0, y=reject_y)
             return
         layout = decision_button_layout(width, height)
         stop_x, stop_y, auxiliary_size = layout["stop"]
@@ -4283,6 +4301,8 @@ class RelayWindow(ExperienceUI):
             backdrop_color=palette.window,
             backdrop_opacity=WINDOW_BACKGROUND_OPACITY,
         )
+        if native_backdrop_enabled and self._hit_shield_window is not None:
+            self._hit_shield_window.configure(background=palette.window)
         hit_shield_ready = (
             self._sync_hit_shield() if native_backdrop_enabled else False
         )
@@ -4439,7 +4459,7 @@ class RelayWindow(ExperienceUI):
             self.root.attributes("-topmost", active)
         except tk.TclError:
             pass
-        if self._hit_shield_window is not None:
+        if self._hit_shield_window is not None and self._backdrop_enabled:
             try:
                 self._hit_shield_window.attributes("-topmost", active)
             except tk.TclError:
@@ -4659,6 +4679,12 @@ class RelayWindow(ExperienceUI):
     def _layout_decision_stage(self) -> None:
         small = self._compact_mode
         show_controls = not small or self._decision_mode == "request"
+        if not small and self._has_options:
+            self.other_option_button.grid(in_=self.answer_row, row=0, column=1, sticky="e", padx=(10, 0))
+        else:
+            self.other_option_button.grid_forget()
+        if not small or not self._has_options:
+            self.other_option_button.place_forget()
         stage = self.COMPACT_STAGE if small else WINDOW_DECISION_STAGE_MIN_HEIGHT
         self.decision_panel.rowconfigure(6, minsize=stage if show_controls else 0)
         if show_controls:
@@ -4675,17 +4701,20 @@ class RelayWindow(ExperienceUI):
         else:
             self.decision_state_label.grid(pady=(0 if small else 4, 0))
 
-    def _set_decision_mode(self, mode: str, *, show_guard: bool = True) -> None:
+    def _set_decision_mode(self, mode: str, *, show_guard: bool = True, has_options: bool = False) -> None:
         # Compact mode reuses the native buttons, hiding them only when no action is available.
         if mode in {"empty", "task"}:
             self.current_request_id = None
-            self.other_option_button.grid_remove()
             for button in (self.stop_button, self.approve_button, self.reject_button):
                 button.set_state(tk.DISABLED)
-        if self._decision_mode != mode or self._show_compact_guard != show_guard:
+        options_changed = has_options != self._has_options
+        if self._decision_mode != mode or self._show_compact_guard != show_guard or options_changed:
+            self._has_options = has_options
             self._decision_mode = mode
             self._show_compact_guard = show_guard
             self._layout_decision_stage()
+            if self._compact_mode and options_changed:
+                self._position_decision_buttons()
         self._schedule_decision_layout()
         if mode == "task":
             if self._detail_expanded:
@@ -4890,6 +4919,7 @@ class RelayWindow(ExperienceUI):
         if (
             self._auto_approval_modal_depth > 0
             or self.root.grab_current() is not None
+            or self.other_option_button.instate(["pressed"])
             or any(button._pressed or button._native_invoke_pending
                    for button in (self.approve_button, self.reject_button, self.stop_button))
         ):
@@ -5105,8 +5135,10 @@ class RelayWindow(ExperienceUI):
         )
         if render_signature == self._content_render_signature:
             return
+        pending = detail["state"] == "pending"
         self._set_decision_mode(
             "result" if detail["state"] in TERMINAL_STATES else "request",
+            has_options=pending and frozen.get("decision_type") == "single_select" and len(frozen["options"]) > 1,
             show_guard=frozen["kind"] != "decision" or bool(frozen.get("manual_only")),
         )
         heading, outcome, alternative = question_presentation(frozen, compact=self._compact_mode)
@@ -5118,11 +5150,6 @@ class RelayWindow(ExperienceUI):
             frozen.get("source_task"), fallback="未标注任务", limit=46
         )
         is_question = frozen["kind"] == "decision"
-        pending = detail["state"] == "pending"
-        if pending and frozen.get("decision_type") == "single_select" and len(frozen["options"]) > 1:
-            self.other_option_button.grid()
-        else:
-            self.other_option_button.grid_remove()
 
         hint = delivery_copy(detail) if detail["state"] in TERMINAL_STATES else alternative
         if is_question:

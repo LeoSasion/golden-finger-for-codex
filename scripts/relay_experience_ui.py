@@ -36,10 +36,11 @@ class ExperienceUI:
         self.queue_button = ttk.Button(self.preferences_row, text="查看队列",
                                        command=self.show_request_queue, style="Diag.HAR.TButton")
         self.queue_button.grid(row=0, column=6, padx=(8, 0))
-        self.other_option_button = ttk.Button(self.answer_row, text="选其他",
-                                              command=self.show_other_options, style="Choose.HAR.TButton")
-        self.other_option_button.grid(row=0, column=1, sticky="e", padx=(10, 0))
-        self.other_option_button.grid_remove()
+        self._has_options = False
+        self.other_option_button = ttk.Button(
+            self.decision_panel, command=self.show_other_options, cursor="hand2",
+        )
+        self.other_option_button.bind("<ButtonPress-1>", lambda _: self._note_decision_interaction())
         self.tree.bind("<ButtonRelease-1>", self._lock_user_selection, add="+")
         self.tree.bind("<KeyRelease>", self._lock_user_selection, add="+")
         self.root.bind("<F1>", lambda _event: self.show_connection_guide())
@@ -66,6 +67,7 @@ class ExperienceUI:
             self._selection_lock_id == self.current_request_id
             or self._detail_expanded
             or self.root.focus_get() is self.other_option_button
+            or self.other_option_button.instate(["pressed"])
             or any(button._pressed or button._native_invoke_pending or (button._enabled and button._focused)
                    for button in (self.approve_button, self.reject_button, self.stop_button))))
 

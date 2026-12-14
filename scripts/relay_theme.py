@@ -271,6 +271,7 @@ def _artwork(style, p):
         ("Detail.HAR.TButton", p.surface, p.surface, 8),
         ("Restart.HAR.TButton", p.surface, p.border, 8),
         ("Choose.HAR.TButton", p.surface, p.surface, 7),
+        ("Options.HAR.TButton", p.tint, p.gold, 10),
         ("Primary.HAR.TButton", p.gold, p.gold, 8),
         ("Filter.HAR.TRadiobutton", p.surface_alt, p.surface_alt, 7),
     ):
@@ -365,11 +366,12 @@ def configure_styles(style: ttk.Style, p: ThemePalette, window_background: str, 
     for name, bg, fg, bold in (
         ("Diag", p.surface, p.text, False), ("Detail", p.surface, p.accent, False),
         ("Quiet", p.surface_alt, p.text, False), ("Choose", p.surface, p.accent, True),
+        ("Options", p.tint, p.accent, True),
         ("Restart", p.surface, p.text, False), ("Primary", p.gold, p.gold_ink, True)
     ):
         key = name + ".HAR.TButton"
         style.configure(key, background=bg, foreground=fg, anchor="center",
-                        font=font(10, "bold" if bold else "normal"), width=0,
+                        font=font(17 if name == "Options" else 10, "bold" if bold else "normal"), width=0,
                         padding=(10, 7), focuscolor=p.accent, relief="flat")
         style.map(key, background=[("disabled", p.disabled_background), ("pressed", p.accent_pressed),
                                    ("active", p.secondary_hover)],

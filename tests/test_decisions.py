@@ -201,7 +201,8 @@ class DecisionWindowTests(unittest.TestCase):
                 self.assertEqual(window.current_request_id, request_id)
                 self.assertEqual(window.action_label.cget("text"), "是否不再提示？")
                 self.assertIn("同意后", window.target_label.cget("text"))
-                self.assertEqual(window.target_label.master, window.other_option_button.master)
+                if kind == "single_select":
+                    self.assertEqual(window.other_option_button.grid_info()["in"], window.answer_row)
                 self.assertEqual(bool(window.other_option_button.grid_info()), kind == "single_select")
                 text = window.detail.get("1.0", "end")
                 self.assertIn("是否不再提示？", text)

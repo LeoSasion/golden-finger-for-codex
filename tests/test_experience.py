@@ -246,7 +246,7 @@ class ExperienceWindowTests(TestCase):
             self.assertGreater(card[1], idle[1])
             self.assertLessEqual(card[1], 280)
             self.assertTrue(window.decision_stage.grid_info())
-            self.assertTrue(window.other_option_button.grid_info())
+            self.assertEqual(window.other_option_button.cget("text"), "选项")
             self.assertIn("5 秒", window.approve_button.cget("text"))
             self.assertTrue(window.approve_button._enabled)
             window.show_request_queue()
@@ -279,20 +279,80 @@ class ExperienceWindowTests(TestCase):
             self.assertEqual(key.winfo_y(), 0)
             self.assertEqual(key.winfo_height(), stage.winfo_height())
             self.assertEqual(key.winfo_x() + key.winfo_width(), stage.winfo_width())
-            self.assertEqual(stop.winfo_y(), 0)
-            self.assertEqual(reject.winfo_y() + reject.winfo_height(), stage.winfo_height())
-            self.assertLessEqual(abs(stop.winfo_height() - reject.winfo_height()), 1)
+            options = window.other_option_button
+            self.assertTrue(options.winfo_ismapped())
+            self.assertEqual(options.cget("text"), "选项")
             self.assertTrue(key._inside_button(20, 20))
             self.assertFalse(key._inside_button(0, 0))
             self.assertFalse(key._inside_button(key.winfo_width(), 20))
-            self.assertEqual(stop.winfo_y() + stop.winfo_height() + 4, reject.winfo_y())
-            for button in (stop, reject):
-                self.assertEqual(button.winfo_x(), 0)
-                self.assertEqual(button.winfo_width() + 4, key.winfo_x())
-                self.assertLessEqual(abs(key.winfo_width() - button.winfo_width()), 1)
-                self.assertGreaterEqual(min(button.winfo_width(), button.winfo_height()), 40)
-            for label in (window.action_label, window.target_label, window.other_option_button):
+
+            def check_left(*buttons):
+                y = stage.winfo_rooty()
+                for button in buttons:
+                    self.assertEqual(button.winfo_rootx(), stage.winfo_rootx())
+                    self.assertEqual(button.winfo_rooty(), y)
+                    self.assertEqual(button.winfo_width() + 4, key.winfo_x())
+                    self.assertLessEqual(abs(key.winfo_width() - button.winfo_width()), 1)
+                    self.assertLessEqual(abs(button.winfo_height() - stop.winfo_height()), 1)
+                    self.assertGreaterEqual(button.winfo_height(), 40)
+                    y += button.winfo_height() + 4
+                self.assertEqual(y - 4, stage.winfo_rooty() + stage.winfo_height())
+
+            check_left(options, stop, reject)
+            for label in (window.action_label, window.target_label):
                 self.assertLessEqual(label.winfo_rooty() + label.winfo_height(), key.winfo_rooty())
+            first = window.current_request_id
+            second = self.submit(window, key="compact-boolean-next")
+            window.refresh()
+            window._select_item(window._request_item_id(second))
+            root.update_idletasks()
+            self.assertFalse(options.winfo_ismapped())
+            check_left(stop, reject)
+            window._select_item(window._request_item_id(first))
+            root.update_idletasks()
+            check_left(options, stop, reject)
+            single = question("single_select", key="compact-one-answer")
+            single["options"] = single["options"][:1]
+            request = window.store.submit("decision", single, CLIENT)[0]
+            window.refresh()
+            window._select_item(window._request_item_id(request["request_id"]))
+            root.update_idletasks()
+            self.assertFalse(options.winfo_ismapped())
+            check_left(stop, reject)
+
+    def test_compact_options_key_opens_picker_without_submitting(self):
+        with patch("relay_broker.load_preferences", return_value={"compact_mode": True}), \
+                contracts.AppearanceTests.hidden_relay() as window:
+            request_id = self.submit(window, kind="single_select")
+            window.refresh()
+            root = window.root
+            root.deiconify()
+            root.update_idletasks()
+            window._position_decision_buttons()
+            root.update_idletasks()
+            stage = window.decision_stage
+            key = root.winfo_containing(stage.winfo_rootx() + 80, stage.winfo_rooty() + 24)
+            self.assertIs(key, window.other_option_button)
+            for submit in (False, True):
+                key.event_generate("<Enter>", x=80, y=24)
+                key.event_generate("<ButtonPress-1>", x=80, y=24)
+                window.refresh()
+                self.assertNotIn(request_id, window._auto_approve_started_at)
+                key.event_generate("<ButtonRelease-1>", x=80, y=24)
+                root.update_idletasks()
+                picker = window._experience_windows["options"]
+                radios = [item for item in widgets(picker) if isinstance(item, tk.Radiobutton)]
+                radios[1].invoke()
+                window.refresh()
+                self.assertNotIn(request_id, window._auto_approve_started_at)
+                self.assertEqual(window.store.detail_for_gui(request_id)["state"], "pending")
+                action = "提交答案" if submit else "返回卡片"
+                next(item for item in widgets(picker)
+                     if isinstance(item, tk.ttk.Button) and item.cget("text") == action).invoke()
+                result = window.store.detail_for_gui(request_id)
+                self.assertEqual(result["state"], "answered" if submit else "pending")
+            self.assertEqual(result["result"]["answer"]["selected_index"], 1)
+            self.assertFalse(key.winfo_manager())
 
     def test_compact_clicks_exclude_corners_and_release_outside(self):
         with patch("relay_broker.load_preferences", return_value={"compact_mode": True}), \
@@ -397,6 +457,8 @@ class ExperienceWindowTests(TestCase):
             window._on_escape(None)
             window.toggle_compact_mode()
             self.assertEqual(window.root.minsize()[0], broker.WINDOW_SNAP_MIN_WIDTH)
+            self.assertEqual(window.other_option_button.cget("text"), "选其他")
+            self.assertEqual(window.other_option_button.grid_info()["in"], window.answer_row)
             self.assertTrue(window.timer_panel.grid_info())
             self.assertTrue(window.footer.grid_info())
             self.assertTrue(window.task_panel.grid_info())

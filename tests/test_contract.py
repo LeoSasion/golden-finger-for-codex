@@ -1137,7 +1137,9 @@ class AppearanceTests(unittest.TestCase):
         server = RelayTCPServer(
             ("127.0.0.1", 0), RelayRequestHandler, token="layout-test", store=store
         )
-        with patch("relay_broker.CodexTaskMonitor.start"), patch(
+        with tempfile.TemporaryDirectory() as settings_dir, patch(
+            "relay_broker.endpoint_directory", return_value=Path(settings_dir)
+        ), patch("relay_broker.CodexTaskMonitor.start"), patch(
             "relay_broker.apply_native_window_appearance", return_value=False
         ), patch("relay_broker.read_codex_theme_preference", return_value="light"), patch.object(
             RelayWindow, "_notify_new_request"
@@ -1570,6 +1572,53 @@ class AppearanceTests(unittest.TestCase):
     def test_acrylic_tint_keeps_the_requested_background_alpha(self) -> None:
         self.assertEqual(acrylic_gradient_color("#181818", 0.60), 0x99181818)
         self.assertEqual(acrylic_gradient_color("#F7F7F5", 0.60), 0x99F5F7F7)
+
+    def test_move_events_coalesce_without_relayout_or_remapping(self) -> None:
+        window = RelayWindow.__new__(RelayWindow)
+        window.root = root = Mock()
+        window._hit_shield_window = shield = Mock()
+        window.closing = False
+        window._hit_shield_sync_job = None
+        window._hit_shield_ready = True
+        window._backdrop_enabled = True
+        window._responsive_layout_signature = (360, True, False, False)
+        window._responsive_layout_job = None
+        root.state.return_value = "normal"
+        child = Mock(widget=Mock())
+        window._hide_hit_shield(child)
+        window._schedule_hit_shield_sync(child)
+        root.after_idle.assert_not_called()
+        move = Mock(widget=root, width=360)
+        for _ in range(10):
+            window._schedule_responsive_layout(move)
+            window._schedule_hit_shield_sync(move)
+        root.after.assert_not_called()
+        root.after_idle.assert_called_once_with(window._run_hit_shield_sync)
+        with patch("relay_broker.place_native_window_behind", return_value=True) as place:
+            window._run_hit_shield_sync()
+            place.assert_called_once_with(root, shield)
+        self.assertIsNone(window._hit_shield_sync_job)
+        root.update_idletasks.assert_not_called()
+        self.assertEqual(shield.method_calls, [])
+        window._schedule_responsive_layout(Mock(widget=root, width=480))
+        root.after.assert_called_once()
+
+    def test_hidden_or_opaque_client_does_not_leave_a_hit_shield(self) -> None:
+        window = RelayWindow.__new__(RelayWindow)
+        window.root = root = Mock()
+        window._hit_shield_window = shield = Mock()
+        window.closing = False
+        window._hit_shield_sync_job = None
+        window._hit_shield_ready = True
+        window._backdrop_enabled = True
+        window._schedule_hit_shield_sync()
+        root.state.return_value = "iconic"
+        window._run_hit_shield_sync()
+        shield.withdraw.assert_called_once()
+        self.assertFalse(window._hit_shield_ready)
+        window._backdrop_enabled = False
+        window._schedule_hit_shield_sync()
+        root.after_idle.assert_called_once()
 
     def test_transparent_client_requires_a_pointer_hit_shield(self) -> None:
         self.assertGreater(WINDOW_HIT_SHIELD_OPACITY, 0.0)
